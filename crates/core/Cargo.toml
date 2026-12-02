@@ -1,0 +1,11 @@
+[package]
+name = "aks-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aks_core"
+
+[dependencies]
+anyhow.workspace = true

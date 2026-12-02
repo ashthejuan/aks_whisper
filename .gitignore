@@ -17,3 +17,6 @@ context/phases/
 eval/audio/
 
 .DS_Store
+
+# Local model downloads for spikes
+/models/

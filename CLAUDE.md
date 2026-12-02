@@ -6,21 +6,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 aks_whisper is a fully local Wispr Flow alternative: hold a hotkey, speak, and get cleaned-up text pasted into whatever text field has focus. It runs on macOS and Windows and is built in Rust with Tauri v2.
 
-**No code exists yet.** The repo only holds the design and plan in `context`. Before writing code, read:
+**Phase 0 (spike) is implemented**: a Cargo workspace with `core`, `audio`, `stt`, and `cli` crates. Before writing code, read:
 - `context/project-idea.md`: product scope, principles, default models.
 - `context/phases/README.md`: architecture, crate layout, per-OS stack, risks.
-- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Work starts at Phase 0.
+- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`.
 
 When you implement a phase or a major feature, update the matching `context/phases` file with what was built, how, and which files changed. `context/phases/` is gitignored.
 
-## Commands (planned; update once the workspace exists)
+## Commands
 
 - `cargo build` / `cargo test` / `cargo clippy --all-targets`: Cargo workspace under `crates/`.
 - `cargo test -p <crate> <test_name>`: run a single test.
-- `cargo run -p cli -- transcribe [--wav <file>] [--repeat N]`: Phase 0 spike (record → whisper → print with timings).
-- `cargo run -p cli -- eval`: score STT and cleanup against the personal eval set (`context/phases/eval-ongoing.md`).
-- `cargo tauri dev` (from `crates/app`): run the desktop app.
-- GPU features: `metal` (plus `coreml`) on macOS; `vulkan` on Windows, which needs the Vulkan SDK to build. CPU is the fallback.
+- `cargo run -p cli --release --features coreml -- transcribe [--wav <file>] [--save <file>] [--repeat N]`: record from the mic (Enter stops) or read a WAV, transcribe, print the text and timings. Other flags: `--model`, `--cpu`, `--language`, `--threads`, `--prompt`, `--no-flash-attn`, `--audio-ctx full|auto|N`, `--profile`.
+- Build prerequisite: `cmake` (whisper-rs-sys compiles whisper.cpp).
+- Models live in `models/` (gitignored): `ggml-large-v3-turbo-q5_0.bin` plus `ggml-large-v3-turbo-encoder.mlmodelc/` for Core ML. The first Core ML load spends about 16 s compiling for the Neural Engine.
+- `cargo run -p cli -- eval` (planned): score STT and cleanup against the personal eval set (`context/phases/eval-ongoing.md`).
+- `cargo tauri dev` (from `crates/app`, planned): run the desktop app.
+- GPU features (on `cli`/`aks-stt`, none by default): `metal` (`coreml` implies `metal`) on macOS; `vulkan` on Windows, which needs the Vulkan SDK to build. CPU is the fallback.
 
 ## Architecture (big picture)
 
@@ -44,6 +46,10 @@ Key design decisions. Don't undo them without updating `context`:
   - Fall back to `enigo` typing.
 - **The overlay must never take focus.** On macOS use a non-activating `NSPanel` (`tauri-nspanel`); on Windows use `WS_EX_NOACTIVATE`. Otherwise the paste lands in the wrong window.
 - **Push-to-talk hotkeys** use low-level hooks: `CGEventTap` on macOS, `WH_KEYBOARD_LL` on Windows. `tauri-plugin-global-shortcut` handles regular key combos.
+
+## CI and Windows testing
+
+`.github/workflows/ci.yml` builds, lints, and tests on macOS arm64 and Windows x64 (CPU), plus a Vulkan build check. Tests that need model files skip themselves in CI. VM, GPU-hardware, and release testing for Windows are deferred; the plan is in `context/windows-testing.md`.
 
 ## Platform gotchas
 

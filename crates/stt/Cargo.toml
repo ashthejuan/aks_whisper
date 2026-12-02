@@ -1,0 +1,21 @@
+[package]
+name = "aks-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+metal = ["whisper-rs/metal"]
+# Core ML encoder (macOS only); implies Metal for the decoder.
+coreml = ["whisper-rs/coreml", "metal"]
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+aks-core = { path = "../core" }
+whisper-rs = { workspace = true, features = ["tracing_backend"] }
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cli"
+path = "src/main.rs"
+
+[features]
+metal = ["aks-stt/metal"]
+coreml = ["aks-stt/coreml", "metal"]
+vulkan = ["aks-stt/vulkan"]
+cuda = ["aks-stt/cuda"]
+
+[dependencies]
+aks-core = { path = "../core" }
+aks-audio = { path = "../audio" }
+aks-stt = { path = "../stt" }
+anyhow.workspace = true
+clap = { workspace = true, features = ["env"] }
+tracing-subscriber.workspace = true
