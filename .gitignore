@@ -1,0 +1,19 @@
+# Rust / Tauri
+/target/
+**/target/
+node_modules/
+dist/
+
+# Secrets
+.env
+
+# Agent phase notes (local only)
+context/phases/
+
+# Local models & eval audio
+*.bin
+*.gguf
+*.mlmodelc/
+eval/audio/
+
+.DS_Store
