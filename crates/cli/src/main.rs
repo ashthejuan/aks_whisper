@@ -1,0 +1,330 @@
+//! Phase 0 spike CLI: record (or load) audio, transcribe with whisper.cpp, print timings.
+
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use aks_audio::{Recorder, convert, wav};
+use aks_core::{SAMPLE_RATE, SttEngine, SttOpts};
+use aks_stt::{AudioCtx, WhisperConfig, WhisperCppEngine};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "cli", about = "aks_whisper developer CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Record from the mic (or read a WAV) and transcribe, printing timings.
+    Transcribe(TranscribeArgs),
+}
+
+#[derive(clap::Args)]
+struct TranscribeArgs {
+    /// Path to a ggml whisper model.
+    #[arg(
+        long,
+        env = "AKS_MODEL",
+        default_value = "models/ggml-large-v3-turbo-q5_0.bin"
+    )]
+    model: PathBuf,
+    /// Transcribe this WAV file instead of recording.
+    #[arg(long)]
+    wav: Option<PathBuf>,
+    /// Save the 16 kHz mono audio to this WAV file.
+    #[arg(long)]
+    save: Option<PathBuf>,
+    /// Transcribe the same audio N times, reusing the loaded engine.
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
+    /// Force CPU inference.
+    #[arg(long)]
+    cpu: bool,
+    /// Language code, or `auto` for detection.
+    #[arg(long, default_value = "en")]
+    language: String,
+    /// Number of inference threads.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Initial prompt text.
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Disable flash attention (on by default with a GPU backend).
+    #[arg(long)]
+    no_flash_attn: bool,
+    /// Encoder context: `full` (30 s window, default), `auto` (clip length + padding),
+    /// or a frame count (50 frames per second). Smaller is faster but may change output.
+    #[arg(long, default_value = "full", value_parser = parse_audio_ctx)]
+    audio_ctx: AudioCtx,
+    /// Also time the mel + encoder stages separately (one extra encoder pass).
+    #[arg(long)]
+    profile: bool,
+}
+
+fn parse_audio_ctx(s: &str) -> Result<AudioCtx, String> {
+    match s {
+        "full" => Ok(AudioCtx::Full),
+        "auto" => Ok(AudioCtx::Auto),
+        n => n
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(AudioCtx::Frames)
+            .ok_or_else(|| format!("expected `full`, `auto` or a positive frame count, got `{n}`")),
+    }
+}
+
+/// Timing statistics over repeated transcription runs.
+#[derive(Debug, Clone, PartialEq)]
+struct Stats {
+    cold: Duration,
+    warm_min: Option<Duration>,
+    warm_mean: Option<Duration>,
+}
+
+impl Stats {
+    fn from_runs(runs: &[Duration]) -> Option<Stats> {
+        let (&cold, warm) = runs.split_first()?;
+        let warm_min = warm.iter().copied().min();
+        let warm_mean = if warm.is_empty() {
+            None
+        } else {
+            let n = u32::try_from(warm.len()).ok()?;
+            Some(warm.iter().sum::<Duration>() / n)
+        };
+        Some(Stats {
+            cold,
+            warm_min,
+            warm_mean,
+        })
+    }
+}
+
+/// Real-time factor: processing time divided by audio duration.
+fn rtf(processing: Duration, audio_secs: f64) -> f64 {
+    if audio_secs <= 0.0 {
+        return f64::NAN;
+    }
+    processing.as_secs_f64() / audio_secs
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn format_summary(load: Duration, audio_secs: f64, stats: &Stats) -> String {
+    let mut out = String::new();
+    out.push_str("--- timing summary ---\n");
+    out.push_str(&format!("model load:      {:.0} ms\n", ms(load)));
+    out.push_str(&format!("audio duration:  {audio_secs:.2} s\n"));
+    out.push_str(&format!(
+        "transcribe cold: {:.0} ms (RTF {:.3})\n",
+        ms(stats.cold),
+        rtf(stats.cold, audio_secs)
+    ));
+    if let (Some(min), Some(mean)) = (stats.warm_min, stats.warm_mean) {
+        out.push_str(&format!(
+            "warm min:        {:.0} ms (RTF {:.3})\n",
+            ms(min),
+            rtf(min, audio_secs)
+        ));
+        out.push_str(&format!(
+            "warm mean:       {:.0} ms (RTF {:.3})\n",
+            ms(mean),
+            rtf(mean, audio_secs)
+        ));
+    }
+    out
+}
+
+fn build_backend() -> String {
+    let mut feats = Vec::new();
+    if cfg!(feature = "metal") {
+        feats.push("metal");
+    }
+    if cfg!(feature = "coreml") {
+        feats.push("coreml");
+    }
+    if cfg!(feature = "vulkan") {
+        feats.push("vulkan");
+    }
+    if cfg!(feature = "cuda") {
+        feats.push("cuda");
+    }
+    if feats.is_empty() {
+        "cpu".to_string()
+    } else {
+        feats.join("+")
+    }
+}
+
+fn acquire_audio(args: &TranscribeArgs) -> Result<Vec<f32>> {
+    let captured = match &args.wav {
+        Some(path) => wav::read_wav(path).with_context(|| format!("reading {}", path.display()))?,
+        None => record_from_mic()?,
+    };
+    if captured.samples.is_empty() {
+        match &args.wav {
+            Some(path) => bail!("{} contains no audio samples", path.display()),
+            None => bail!(
+                "captured audio is empty. On macOS, check System Settings -> Privacy & Security -> \
+                 Microphone and allow your terminal app."
+            ),
+        }
+    }
+    let t = Instant::now();
+    let audio = convert::to_16k_mono(&captured).context("converting to 16 kHz mono")?;
+    eprintln!("audio conversion: {:.1} ms", ms(t.elapsed()));
+    Ok(audio)
+}
+
+fn record_from_mic() -> Result<aks_audio::Captured> {
+    eprintln!("Recording… press Enter to stop");
+    let recorder = Recorder::start().context("starting microphone capture")?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("reading stdin")?;
+    recorder.stop().context("stopping microphone capture")
+}
+
+fn stt_opts(args: &TranscribeArgs) -> SttOpts {
+    let language = match args.language.as_str() {
+        "auto" => None,
+        code => Some(code.to_string()),
+    };
+    SttOpts {
+        language,
+        n_threads: args.threads,
+        initial_prompt: args.prompt.clone(),
+    }
+}
+
+fn run_transcribe(args: TranscribeArgs) -> Result<()> {
+    if args.repeat == 0 {
+        bail!("--repeat must be at least 1");
+    }
+    eprintln!("build backend: {}", build_backend());
+    eprintln!("system info: {}", aks_stt::system_info());
+
+    let t = Instant::now();
+    let defaults = WhisperConfig::new(!args.cpu);
+    let config = WhisperConfig {
+        flash_attn: defaults.flash_attn && !args.no_flash_attn,
+        audio_ctx: args.audio_ctx,
+        ..defaults
+    };
+    let engine = WhisperCppEngine::load(&args.model, config)
+        .with_context(|| format!("loading model {}", args.model.display()))?;
+    let load = t.elapsed();
+    eprintln!("model load: {:.0} ms", ms(load));
+
+    let audio = acquire_audio(&args)?;
+    if let Some(path) = &args.save {
+        wav::write_wav(path, &audio, SAMPLE_RATE)
+            .with_context(|| format!("writing {}", path.display()))?;
+        eprintln!("saved audio to {}", path.display());
+    }
+    let audio_secs = audio.len() as f64 / f64::from(SAMPLE_RATE);
+
+    let opts = stt_opts(&args);
+    let mut runs = Vec::with_capacity(args.repeat);
+    let mut text = String::new();
+    for i in 1..=args.repeat {
+        let t = Instant::now();
+        text = engine.transcribe(&audio, &opts)?;
+        let d = t.elapsed();
+        eprintln!("run {i}: {:.0} ms", ms(d));
+        runs.push(d);
+    }
+    println!("{}", text.trim());
+    if args.profile {
+        let t = engine.profile_encoder(&audio, &opts)?;
+        eprintln!(
+            "profile: mel {:.1} ms, encode {:.0} ms; decode ≈ warm total − these",
+            ms(t.mel),
+            ms(t.encode)
+        );
+    }
+    if let Some(stats) = Stats::from_runs(&runs) {
+        eprint!("{}", format_summary(load, audio_secs, &stats));
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+    match Cli::parse().command {
+        Command::Transcribe(args) => run_transcribe(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn stats_single_run_has_no_warm() {
+        let s = Stats::from_runs(&[d(500)]).unwrap();
+        assert_eq!(
+            s,
+            Stats {
+                cold: d(500),
+                warm_min: None,
+                warm_mean: None
+            }
+        );
+    }
+
+    #[test]
+    fn stats_multiple_runs() {
+        let s = Stats::from_runs(&[d(900), d(300), d(100), d(200)]).unwrap();
+        assert_eq!(s.cold, d(900));
+        assert_eq!(s.warm_min, Some(d(100)));
+        assert_eq!(s.warm_mean, Some(d(200)));
+    }
+
+    #[test]
+    fn audio_ctx_arg() {
+        assert_eq!(parse_audio_ctx("full"), Ok(AudioCtx::Full));
+        assert_eq!(parse_audio_ctx("auto"), Ok(AudioCtx::Auto));
+        assert_eq!(parse_audio_ctx("768"), Ok(AudioCtx::Frames(768)));
+        assert!(parse_audio_ctx("0").is_err() && parse_audio_ctx("x").is_err());
+    }
+
+    #[test]
+    fn stats_empty() {
+        assert!(Stats::from_runs(&[]).is_none());
+    }
+
+    #[test]
+    fn rtf_calc() {
+        assert!((rtf(d(500), 10.0) - 0.05).abs() < 1e-9);
+        assert!(rtf(d(500), 0.0).is_nan());
+    }
+
+    #[test]
+    fn summary_format() {
+        let s = Stats::from_runs(&[d(1000), d(500)]).unwrap();
+        let out = format_summary(d(2000), 10.0, &s);
+        assert!(out.contains("model load:      2000 ms"));
+        assert!(out.contains("audio duration:  10.00 s"));
+        assert!(out.contains("cold: 1000 ms (RTF 0.100)"));
+        assert!(out.contains("warm mean:       500 ms (RTF 0.050)"));
+    }
+}

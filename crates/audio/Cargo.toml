@@ -1,0 +1,13 @@
+[package]
+name = "aks-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpal.workspace = true
+rubato.workspace = true
+hound.workspace = true
+tracing.workspace = true
+aks-core = { path = "../core" }

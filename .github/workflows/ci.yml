@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# Model files (`models/`) are gitignored and not available in CI, so the
+# integration tests that need them skip themselves. CI checks that the code
+# builds, lints and passes unit tests on both OSes; it does not measure speed.
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (CPU)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (Metal)
+        run: cargo clippy --workspace --all-targets --features cli/metal -- -D warnings
+      - name: Clippy (Core ML)
+        run: cargo clippy -p cli --all-targets --features coreml -- -D warnings
+      - name: Test (Metal)
+        run: cargo test --workspace --features cli/metal --release
+
+  windows:
+    name: Windows (x64, CPU)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --release
+
+  # Build check only: proves the `vulkan` feature compiles against the Vulkan
+  # SDK. Runners have no GPU, so nothing is run on it.
+  windows-vulkan:
+    name: Windows (x64, Vulkan build)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+      - name: Build
+        run: cargo build -p cli --release --features vulkan
