@@ -12,7 +12,6 @@
   let saving = false; // Save stays disabled until the in-flight save returns
 
   const els = {
-    modelPath: $("model-path"),
     language: $("language"),
     useGpu: $("use-gpu"),
     hotkey: $("hotkey"),
@@ -170,12 +169,7 @@
     $("status-meta").textContent = view.last
       ? `Last: ${formatMs(view.last.audio_ms)} of speech, ready in ${formatMs(view.last.total_ms)}`
       : "";
-    const m = view.model;
-    const st = $("model-status");
-    if (m.state === "ready") setMsg(st, `Loaded ${m.name} in ${formatMs(m.load_ms)}.`, "ok");
-    else if (m.state === "loading") setMsg(st, "Loading the model…", "");
-    else if (m.state === "failed") setMsg(st, m.message, "error");
-    else setMsg(st, "No model selected. Choose a file to start dictating.", "warn");
+    window.aksModels.setStatus(view.model);
   }
 
   // ---------- shortcut recording ----------
@@ -320,34 +314,8 @@
     updateSave();
   }
 
-  // Models are managed by the model commands, not the settings form (interim UI).
-  // Errors go to #model-add-msg, which renderStatus never overwrites.
-  async function refreshModel() {
-    try {
-      const v = await invoke("list_models");
-      const active = v.stt.find((e) => e.active);
-      els.modelPath.value = active ? active.name : "";
-      els.modelPath.title = active ? active.source : "";
-    } catch (err) {
-      setMsg($("model-add-msg"), String(err), "error");
-    }
-  }
-
-  async function browse() {
-    const msg = $("model-add-msg");
-    try {
-      const path = await invoke("pick_model_path", { directory: false });
-      if (path) {
-        setMsg(msg, "", "");
-        await invoke("add_model", { input: path, role: "stt", activate: true });
-        await refreshModel();
-      }
-    } catch (err) {
-      setMsg(msg, String(err), "error");
-    }
-  }
-
-  function onEdit() {
+  function onEdit(e) {
+    if (e && e.target && e.target.closest && e.target.closest("#models-chapter")) return;
     setMsg(els.saveMsg, "", "");
     updateSave();
   }
@@ -373,14 +341,12 @@
     document.querySelectorAll('input[name="mode"]').forEach((r) =>
       r.addEventListener("change", checkHotkey),
     );
-    $("browse").addEventListener("click", browse);
     $("record").addEventListener("click", () => (capture ? stopCapture() : startCapture()));
     $("open-permissions").addEventListener("click", () =>
       invoke("open_onboarding").catch(() => {}),
     );
     listen("status", renderStatus);
-    listen("models-changed", refreshModel);
-    refreshModel();
+    window.aksModels.init().catch(() => {});
     updateSave();
   }
 

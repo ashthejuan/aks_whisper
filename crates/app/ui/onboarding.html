@@ -53,6 +53,52 @@
         <p class="msg" id="perm-msg" aria-live="polite"></p>
       </section>
 
+      <section class="chapter" id="model-step" aria-labelledby="h-model" hidden>
+        <h2 id="h-model">Speech model <span class="chip is-needed" id="model-chip">Needed</span></h2>
+        <p class="note" id="model-lead">Dictation needs a speech model to turn your voice into text. You can finish setup without one, but nothing will be typed until one is ready.</p>
+
+        <div class="step-gap" id="model-dropzone-wrap">
+          <div class="dl-card" id="rec-card" hidden>
+            <div class="dl-head">
+              <div>
+                <div class="model-name" id="rec-name">Recommended model</div>
+                <div class="model-meta" id="rec-meta"></div>
+              </div>
+              <div class="row">
+                <button type="button" class="primary" id="rec-start">Download recommended</button>
+                <button type="button" class="quiet" id="rec-cancel" hidden>Cancel</button>
+              </div>
+            </div>
+            <progress id="rec-bar" max="100" aria-label="Download progress" hidden></progress>
+            <span class="dl-text" id="rec-text"></span>
+            <div class="check" id="rec-llm-wrap" hidden>
+              <input type="checkbox" id="rec-llm" />
+              <label for="rec-llm" id="rec-llm-label">Also download the rewrite model</label>
+              <p class="hint">Used later for AI rewriting. Dictation does not need it.</p>
+            </div>
+            <p class="msg" id="rec-msg" role="status" aria-live="polite"></p>
+          </div>
+
+          <div id="model-existing">
+          <h3 class="sub-title step-gap">Use existing files</h3>
+          <p class="hint" id="scan-hint">Looks in the app's models folder and in other apps that keep Whisper models.</p>
+          <ul class="list-plain" id="scan-list" aria-label="Models found on this computer"></ul>
+          <p class="msg" id="scan-msg" role="alert"></p>
+
+          <div class="dropzone" id="model-drop" role="group" aria-label="Add a speech model from a file">
+            <p class="dz-title">Drop a model file or folder here</p>
+            <p class="hint">A Whisper model (.bin) or an ONNX folder.</p>
+            <div class="row">
+              <button type="button" id="pick-file">Choose file…</button>
+              <button type="button" id="pick-dir">Choose folder…</button>
+            </div>
+            <p class="msg" id="drop-msg" role="alert"></p>
+          </div>
+          <p class="hint">Want a speech server or a different model? Add it later in App settings.</p>
+          </div>
+        </div>
+      </section>
+
       <section class="chapter" aria-labelledby="h-notes">
         <h2 id="h-notes">Good to know</h2>
         <div data-mac-only>
