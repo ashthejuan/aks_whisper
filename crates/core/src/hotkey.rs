@@ -68,14 +68,65 @@ impl Trigger {
         if s.is_empty() {
             bail!("hotkey must not be empty");
         }
-        if s.contains('+') {
-            if s.split('+').any(|p| p.trim().is_empty()) {
-                return Err(anyhow!("invalid hotkey combo: {s:?}"));
-            }
-            return Ok(Self::Combo(s.to_string()));
+        if let Some(m) = ModifierKey::from_alias(s) {
+            return Ok(Self::Modifier(m));
         }
-        Ok(ModifierKey::from_alias(s).map_or_else(|| Self::Combo(s.to_string()), Self::Modifier))
+        validate_combo(s)?;
+        Ok(Self::Combo(s.to_string()))
     }
+}
+
+const COMBO_MODIFIERS: [&str; 11] = [
+    "ctrl",
+    "control",
+    "cmd",
+    "command",
+    "super",
+    "meta",
+    "alt",
+    "option",
+    "shift",
+    "cmdorctrl",
+    "commandorcontrol",
+];
+
+fn is_combo_modifier(part: &str) -> bool {
+    COMBO_MODIFIERS.contains(&part.to_ascii_lowercase().as_str())
+}
+
+/// `F1`..`F24`.
+fn is_function_key(s: &str) -> bool {
+    let up = s.to_ascii_uppercase();
+    up.strip_prefix('F')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+/// A combo needs at least one modifier plus a final non-modifier key, or be a lone F-key.
+fn validate_combo(s: &str) -> Result<()> {
+    if !s.contains('+') {
+        if is_function_key(s) {
+            return Ok(());
+        }
+        if is_combo_modifier(s) {
+            bail!(
+                "{s:?} is ambiguous; use LeftCtrl/RightCtrl, LeftAlt/RightAlt (Option), LeftMeta/RightMeta (Cmd) or LeftShift/RightShift"
+            );
+        }
+        bail!("hotkey {s:?} needs a modifier (e.g. Ctrl+{s}) or must be F1-F24");
+    }
+    let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(anyhow!("invalid hotkey combo: {s:?}"));
+    }
+    let (key, mods) = parts.split_last().ok_or_else(|| anyhow!("empty hotkey"))?;
+    if is_combo_modifier(key) {
+        bail!("hotkey combo {s:?} must end with a non-modifier key");
+    }
+    if !mods.iter().any(|m| is_combo_modifier(m)) {
+        bail!("hotkey combo {s:?} must include a modifier (Ctrl, Alt, Shift, Cmd...)");
+    }
+    Ok(())
 }
 
 impl fmt::Display for Trigger {
@@ -113,6 +164,17 @@ mod tests {
         );
         assert_eq!(Trigger::parse("F13").unwrap(), Trigger::Combo("F13".into()));
         assert!(Trigger::parse("Ctrl+").is_err());
+        assert!(Trigger::parse("Ctrl+Shift").is_err());
+        assert!(Trigger::parse("a").is_err());
+        assert!(Trigger::parse("Shift+Alt+F1").is_ok());
+        assert!(Trigger::parse("F24").is_ok());
+        assert!(Trigger::parse("F25").is_err());
+        assert!(Trigger::parse("CmdOrCtrl+Space").is_ok());
+        assert!(Trigger::parse("Space+A").is_err());
+        for bare in ["Option", "Cmd", "Shift", "Ctrl"] {
+            let e = Trigger::parse(bare).unwrap_err().to_string();
+            assert!(e.contains("LeftCtrl"), "{e}");
+        }
         assert!(Trigger::parse("  ").is_err());
     }
 

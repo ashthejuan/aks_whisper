@@ -156,7 +156,8 @@ impl Config {
         ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.config_dir().join("config.toml"))
     }
 
-    /// Load from `path`; a missing file yields the defaults.
+    /// Load from `path`; a missing file yields the defaults. Strict: any other error is
+    /// returned.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text)
@@ -166,18 +167,72 @@ impl Config {
         }
     }
 
-    /// Atomically write to `path` (temp file in the same directory, then rename).
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context("cannot serialize config")?;
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create {}", dir.display()))?;
+    /// Like [`Config::load`] but never fails: on a parse/type error the file is renamed to
+    /// `<name>.corrupt` and defaults are returned with a warning for the UI/log. Other I/O
+    /// errors return defaults with a warning and leave the file alone.
+    pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                let w = format!("cannot read config {}: {e}; using defaults", path.display());
+                return (Self::default(), Some(w));
+            }
+        };
+        match toml::from_str(&text) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                let mut bad = path.as_os_str().to_owned();
+                bad.push(".corrupt");
+                let bad = PathBuf::from(bad);
+                let moved = match std::fs::rename(path, &bad) {
+                    Ok(()) => format!("moved to {}", bad.display()),
+                    Err(re) => format!("could not be moved aside ({re})"),
+                };
+                let w = format!(
+                    "invalid config {} ({}); {moved}; using defaults",
+                    path.display(),
+                    e.message()
+                );
+                (Self::default(), Some(w))
+            }
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    }
+
+    /// Durably and atomically write to `path`: unique temp file in the same directory,
+    /// `sync_all`, then rename over the target.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let text = toml::to_string_pretty(self).context("cannot serialize config")?;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let name = path.file_name().map_or_else(
+            || "config".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let tmp = dir.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        let result = write()
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .with_context(|| format!("cannot write {}", path.display()));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// STT options derived from this config (`"auto"` language and empty prompt become `None`).
@@ -231,7 +286,8 @@ mod tests {
         c.insertion.method = InsertMethod::Type;
         c.insertion.type_apps = vec!["com.foo".into()];
         c.save(&p).unwrap();
-        assert!(!p.with_extension("toml.tmp").exists());
+        let names: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().collect();
+        assert_eq!(names.len(), 1, "temp file left behind");
         assert_eq!(Config::load(&p).unwrap(), c);
     }
 
@@ -254,5 +310,31 @@ mod tests {
         let o = c.stt_opts();
         assert!(o.language.is_none());
         assert_eq!(o.initial_prompt.as_deref(), Some("Kubernetes"));
+    }
+
+    #[test]
+    fn load_or_default_quarantines_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[stt\n").unwrap();
+        let (c, warn) = Config::load_or_default(&p);
+        assert_eq!(c, Config::default());
+        assert!(warn.unwrap().contains("corrupt"));
+        assert!(!p.exists());
+        assert!(dir.path().join("config.toml.corrupt").exists());
+        // Wrong type is also corrupt.
+        std::fs::write(&p, "[audio]\npreroll_ms = \"x\"\n").unwrap();
+        assert!(Config::load_or_default(&p).1.is_some());
+    }
+
+    #[test]
+    fn load_or_default_missing_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, w) = Config::load_or_default(&dir.path().join("none.toml"));
+        assert!(w.is_none() && c == Config::default());
+        // A directory is an I/O error, not a parse error: no rename.
+        let (_, w) = Config::load_or_default(dir.path());
+        assert!(w.is_some());
+        assert!(dir.path().exists());
     }
 }

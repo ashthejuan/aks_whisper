@@ -1,6 +1,7 @@
 //! Pipeline state machine: audio -> VAD -> STT -> cleanup -> insertion, on one worker thread.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,13 +38,18 @@ pub enum Command {
     Toggle,
     /// Discard the current recording / transcription.
     Cancel,
-    /// Load (or replace) the STT engine; it stays warm afterwards.
+    /// Load (or replace) the STT engine on the worker thread; it stays warm afterwards.
+    /// This blocks the worker for the duration of the load (deferred while recording); prefer
+    /// [`Command::SetEngine`] for slow loads.
     LoadModel(EngineLoader),
+    /// Hand over an already-loaded engine and the milliseconds the load took. Emits
+    /// `ModelLoaded`. Deferred while recording.
+    SetEngine(Box<dyn SttEngine>, u64),
     /// Drop the loaded engine.
     UnloadModel,
-    /// Swap the audio source (e.g. after a device change). Ignored while busy.
+    /// Swap the audio source (e.g. after a device change). Deferred while recording.
     ReplaceAudio(Box<dyn AudioSource>),
-    /// Swap the text sink. Ignored while busy.
+    /// Swap the text sink. Deferred while recording.
     ReplaceSink(Box<dyn TextSink>),
     /// Update runtime options.
     SetOptions(PipelineOptions),
@@ -58,8 +64,21 @@ pub struct PipelineOptions {
     pub stt: SttOpts,
     /// Recordings shorter than this are discarded as accidental taps.
     pub min_duration: Duration,
+    /// Recordings are stopped automatically after this long.
+    pub max_duration: Duration,
     /// Append a space after the inserted text.
     pub trailing_space: bool,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            stt: SttOpts::default(),
+            min_duration: Duration::from_millis(250),
+            max_duration: Duration::from_secs(300),
+            trailing_space: false,
+        }
+    }
 }
 
 /// Events reported through the `on_event` callback.
@@ -116,6 +135,7 @@ impl Pipeline {
             state: Arc::clone(&state),
             on_event: Arc::new(on_event),
             busy_until: Instant::now(),
+            deferred: Vec::new(),
             recording_since: None,
         };
         let join = std::thread::Builder::new()
@@ -202,6 +222,8 @@ struct Worker {
     /// User commands stamped before this were sent while we were busy and are dropped.
     busy_until: Instant,
     recording_since: Option<Instant>,
+    /// Engine/audio/sink swaps received while recording; applied on return to idle.
+    deferred: Vec<Command>,
 }
 
 /// What a finished stop-handling produced.
@@ -213,14 +235,47 @@ enum Outcome {
 
 impl Worker {
     fn run(mut self, rx: &Receiver<Stamped>) {
-        while let Ok(Stamped { cmd, at }) = rx.recv() {
-            if !self.handle(cmd, at) {
-                break;
+        loop {
+            let msg = match self.recording_since {
+                Some(since) => {
+                    let left = self.opts.max_duration.saturating_sub(since.elapsed());
+                    match rx.recv_timeout(left) {
+                        Ok(m) => Some(m),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => break,
+                },
+            };
+            let keep_going = catch_unwind(AssertUnwindSafe(|| match msg {
+                Some(Stamped { cmd, at }) => self.handle(cmd, at),
+                None => {
+                    self.on_stop();
+                    true
+                }
+            }));
+            match keep_going {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => self.recover_from_panic(),
             }
         }
         if self.recording_since.take().is_some() {
-            self.audio.abort();
+            let _ = catch_unwind(AssertUnwindSafe(|| self.audio.abort()));
         }
+        *lock(&self.state) = PipelineState::Idle;
+        self.emit(PipelineEvent::State(PipelineState::Idle));
+    }
+
+    /// A component panicked: release the mic and force the state back to Idle.
+    fn recover_from_panic(&mut self) {
+        self.recording_since = None;
+        let _ = catch_unwind(AssertUnwindSafe(|| self.audio.abort()));
+        self.busy_until = Instant::now();
+        self.set_state(PipelineState::Idle);
     }
 
     /// Returns false on shutdown.
@@ -237,18 +292,40 @@ impl Worker {
                 }
             }
             Command::Cancel => self.on_cancel(),
-            Command::LoadModel(loader) => self.load_model(loader),
             Command::UnloadModel => self.engine = None,
-            Command::ReplaceAudio(a) => self.audio = a,
-            Command::ReplaceSink(s) => self.sink = s,
             Command::SetOptions(o) => self.opts = o,
             Command::Shutdown => return false,
+            swap => {
+                if self.recording_since.is_some() {
+                    self.deferred.push(swap);
+                } else {
+                    self.apply_swap(swap);
+                }
+            }
         }
         true
     }
 
+    /// Apply a LoadModel / SetEngine / ReplaceAudio / ReplaceSink command.
+    fn apply_swap(&mut self, cmd: Command) {
+        match cmd {
+            Command::LoadModel(loader) => self.load_model(loader),
+            Command::SetEngine(e, load_ms) => self.set_engine(e, load_ms),
+            Command::ReplaceAudio(a) => self.audio = a,
+            Command::ReplaceSink(s) => self.sink = s,
+            _ => {}
+        }
+    }
+
+    fn apply_deferred(&mut self) {
+        for cmd in std::mem::take(&mut self.deferred) {
+            self.apply_swap(cmd);
+        }
+    }
+
+    /// Deliver an event; a panicking listener must not affect the pipeline.
     fn emit(&self, ev: PipelineEvent) {
-        (self.on_event)(ev);
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.on_event)(ev)));
     }
 
     fn set_state(&self, s: PipelineState) {
@@ -258,6 +335,7 @@ impl Worker {
 
     /// Return to idle. Stamps `busy_until` first so commands sent during the work are stale.
     fn finish(&mut self) {
+        self.apply_deferred();
         self.busy_until = Instant::now();
         self.set_state(PipelineState::Idle);
     }
@@ -270,18 +348,22 @@ impl Worker {
     fn load_model(&mut self, loader: EngineLoader) {
         let t = Instant::now();
         match loader() {
-            Ok(engine) => {
-                let name = engine.name().to_string();
-                self.engine = Some(engine);
-                self.emit(PipelineEvent::ModelLoaded {
-                    name,
-                    load_ms: millis(t.elapsed()),
+            Ok(engine) => self.set_engine(engine, millis(t.elapsed())),
+            Err(e) => {
+                self.busy_until = Instant::now();
+                self.emit(PipelineEvent::ModelError {
+                    message: format!("{e:#}"),
                 });
             }
-            Err(e) => self.emit(PipelineEvent::ModelError {
-                message: format!("{e:#}"),
-            }),
         }
+    }
+
+    fn set_engine(&mut self, engine: Box<dyn SttEngine>, load_ms: u64) {
+        let name = engine.name().to_string();
+        self.engine = Some(engine);
+        // Before emitting, so a press made after seeing the event is not treated as stale.
+        self.busy_until = Instant::now();
+        self.emit(PipelineEvent::ModelLoaded { name, load_ms });
     }
 
     fn on_start(&mut self) {
@@ -361,7 +443,11 @@ impl Worker {
         if self.opts.trailing_space {
             text.push(' ');
         }
+        if self.abort.is_aborted() {
+            return Ok(Outcome::Cancelled);
+        }
         self.set_state(PipelineState::Inserting);
+        // Not cancellable once started: a paste in flight cannot be recalled.
         self.sink.insert(&text)?;
         self.emit(PipelineEvent::Transcript {
             text: text.trim_end().to_string(),
@@ -451,9 +537,8 @@ mod tests {
 
     fn opts(min_ms: u64) -> PipelineOptions {
         PipelineOptions {
-            stt: SttOpts::default(),
             min_duration: Duration::from_millis(min_ms),
-            trailing_space: false,
+            ..PipelineOptions::default()
         }
     }
 
@@ -759,6 +844,132 @@ mod tests {
         f.h.stop();
         f.wait_state(PipelineState::Error("no speech model loaded".into()));
         f.h.shutdown();
+    }
+
+    fn mock_audio(log: &Log) -> Box<dyn AudioSource> {
+        Box::new(MockAudio {
+            log: Arc::clone(log),
+            pcm: vec![0.1; 16_000],
+            fail_start: false,
+        })
+    }
+
+    #[test]
+    fn replace_audio_and_sink_deferred_while_recording() {
+        let f = fixture();
+        f.load(text_engine("a"));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        let new_audio: Log = Arc::default();
+        let new_sink: Log = Arc::default();
+        f.h.send(Command::ReplaceAudio(mock_audio(&new_audio)));
+        f.h.send(Command::ReplaceSink(Box::new(MockSink(Arc::clone(
+            &new_sink,
+        )))));
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        // The old source finished the recording and the old sink got the text.
+        assert_eq!(f.audio_log(), ["start", "stop"]);
+        assert_eq!(f.sink_log(), ["a"]);
+        f.wait_state(PipelineState::Idle);
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(lock(&new_audio).clone(), ["start", "stop"]);
+        assert_eq!(lock(&new_sink).clone(), ["a"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn set_engine_deferred_while_recording() {
+        let f = fixture();
+        f.load(text_engine("old"));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.send(Command::SetEngine(
+            Box::new(FnEngine("new", |_| Ok("new".into()))),
+            7,
+        ));
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        let e = f.wait(|e| matches!(e, PipelineEvent::ModelLoaded { .. }));
+        assert!(matches!(e, PipelineEvent::ModelLoaded { ref name, load_ms: 7 } if name == "new"));
+        f.wait_state(PipelineState::Idle);
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.sink_log(), ["old", "new"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn panicking_listener_is_harmless() {
+        let sink: Log = Arc::default();
+        let audio: Log = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let h = Pipeline::spawn(
+            mock_audio(&audio),
+            Box::new(MockVad(true)),
+            Box::new(MockSink(Arc::clone(&sink))),
+            opts(0),
+            move |e| {
+                let _ = lock(&tx).send(e);
+                panic!("bad listener");
+            },
+        );
+        h.send(Command::LoadModel(text_engine("x")));
+        // Commands sent during a load are dropped, so wait for it to finish.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .is_ok_and(|e| matches!(e, PipelineEvent::ModelLoaded { .. }))
+        );
+        h.start();
+        h.stop();
+        let t = Instant::now();
+        while lock(&sink).is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lock(&sink).clone(), ["x"]);
+        h.shutdown();
+    }
+
+    #[test]
+    fn panicking_engine_recovers_to_idle() {
+        let f = fixture();
+        f.load(engine("p", |_| panic!("engine blew up")));
+        f.h.start();
+        f.h.stop();
+        f.wait_state(PipelineState::Idle);
+        assert_eq!(f.h.state(), PipelineState::Idle);
+        assert_eq!(f.audio_log(), ["start", "stop", "abort"]);
+        f.load(text_engine("fine"));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn max_duration_auto_stops() {
+        let mut o = opts(0);
+        o.max_duration = Duration::from_millis(20);
+        let f = fixture_with(true, false, o);
+        f.load(text_engine("long"));
+        f.h.start();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.audio_log(), ["start", "stop"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn shutdown_publishes_idle() {
+        let f = fixture();
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.clone().shutdown();
+        assert_eq!(f.h.state(), PipelineState::Idle);
+        assert_eq!(f.audio_log(), ["start", "abort"]);
     }
 
     #[test]

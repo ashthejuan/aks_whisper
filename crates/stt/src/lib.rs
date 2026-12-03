@@ -215,6 +215,10 @@ fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     if let Some(prompt) = opts.initial_prompt.as_deref().filter(|s| !s.is_empty()) {
         p.set_initial_prompt(prompt);
     }
+    // Abort is polled by whisper.cpp between decoder steps and encoder graph nodes on ggml
+    // backends. A Core ML encode is a single opaque call and cannot be interrupted mid-run;
+    // the abort takes effect once it returns. Note: whisper-rs 0.16's
+    // `set_abort_callback_safe` leaks one small boxed closure per call. Accepted.
     if let Some(flag) = opts.abort.clone() {
         p.set_abort_callback_safe(move || flag.is_aborted());
     }
