@@ -1,6 +1,6 @@
 //! Long-lived microphone source with a pre-roll ring buffer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -101,14 +101,6 @@ impl Ring {
     }
 }
 
-/// Result of feeding audio to an [`Assembler`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pushed {
-    Ok,
-    /// The utterance just hit the length cap (reported once per utterance).
-    JustCapped,
-}
-
 /// Routes incoming audio either to the pre-roll ring or to the current utterance.
 #[derive(Debug, Default)]
 struct Assembler {
@@ -135,22 +127,18 @@ impl Assembler {
         self.capped = false;
     }
 
-    fn push(&mut self, data: &[f32]) -> Pushed {
+    /// Feed audio. Beyond the cap, audio is dropped and `capped` is set.
+    fn push(&mut self, data: &[f32]) {
         if !self.recording {
             self.ring.push(data);
-            return Pushed::Ok;
+            return;
         }
         let room = self.max_samples.saturating_sub(self.utterance.len());
         if data.len() <= room {
             self.utterance.extend_from_slice(data);
-            return Pushed::Ok;
-        }
-        self.utterance.extend_from_slice(&data[..room]);
-        if self.capped {
-            Pushed::Ok
         } else {
+            self.utterance.extend_from_slice(&data[..room]);
             self.capped = true;
-            Pushed::JustCapped
         }
     }
 
@@ -187,19 +175,35 @@ impl Assembler {
 struct Shared {
     asm: Mutex<Assembler>,
     dead: AtomicBool,
+    /// Generation of the stream whose audio is accepted (0 = none yet).
+    current_gen: AtomicU64,
+    next_gen: AtomicU64,
 }
 
 struct OpenStream {
     // Kept alive to keep the callback running.
     _stream: Stream,
     name: String,
+    /// A named device was requested but was missing, so the default is in use.
+    fallback: bool,
 }
 
-/// Lock order: `slot` before `shared.asm`.
+/// A freshly built stream that has not been installed yet.
+struct Built {
+    open: OpenStream,
+    epoch: u64,
+    sample_rate: u32,
+    channels: u16,
+}
+
+/// Lock order: `slot` before `shared.asm`. `slot` is never held while enumerating
+/// devices or building streams.
 struct Core {
     cfg: MicConfig,
     shared: Arc<Shared>,
     slot: Mutex<Option<OpenStream>>,
+    /// Whether the last background open attempt failed (to log only on change).
+    failing: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -227,18 +231,23 @@ pub fn default_input_device_name() -> Option<String> {
         .map(|d| device_name(&d))
 }
 
-fn find_device(name: Option<&str>) -> Result<cpal::Device> {
-    let host = cpal::default_host();
+fn named_device(name: &str) -> Option<cpal::Device> {
+    let mut devices = cpal::default_host().input_devices().ok()?;
+    devices.find(|d| device_name(d) == name)
+}
+
+/// Resolve the device; the flag is true when a named device was missing.
+fn find_device(name: Option<&str>) -> Result<(cpal::Device, bool)> {
     if let Some(wanted) = name {
-        if let Ok(mut devices) = host.input_devices()
-            && let Some(d) = devices.find(|d| device_name(d) == wanted)
-        {
-            return Ok(d);
+        if let Some(d) = named_device(wanted) {
+            return Ok((d, false));
         }
         tracing::warn!(device = wanted, "input device not found, using default");
     }
-    host.default_input_device()
-        .ok_or_else(|| anyhow!("no default input device"))
+    let default = cpal::default_host()
+        .default_input_device()
+        .ok_or_else(|| anyhow!("no default input device"))?;
+    Ok((default, name.is_some()))
 }
 
 fn build_stream(
@@ -246,11 +255,12 @@ fn build_stream(
     config: &StreamConfig,
     format: SampleFormat,
     shared: &Arc<Shared>,
+    epoch: u64,
 ) -> Result<Stream> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, shared),
-        SampleFormat::I16 => build_typed::<i16>(device, config, shared),
-        SampleFormat::U16 => build_typed::<u16>(device, config, shared),
+        SampleFormat::F32 => build_typed::<f32>(device, config, shared, epoch),
+        SampleFormat::I16 => build_typed::<i16>(device, config, shared, epoch),
+        SampleFormat::U16 => build_typed::<u16>(device, config, shared, epoch),
         other => Err(anyhow!("unsupported input sample format: {other:?}")),
     }
 }
@@ -259,6 +269,7 @@ fn build_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     shared: &Arc<Shared>,
+    epoch: u64,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -268,19 +279,20 @@ where
     let err_shared = Arc::clone(shared);
     let mut scratch: Vec<f32> = Vec::new();
     let on_data = move |data: &[T], _: &cpal::InputCallbackInfo| {
+        // Audio from streams that are not (or no longer) installed is ignored.
+        if data_shared.current_gen.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         scratch.clear();
         scratch.extend(data.iter().map(|s| s.to_sample::<f32>()));
-        // Short lock; drop the data if the lock is poisoned. Never panic here.
-        let Ok(mut asm) = data_shared.asm.lock() else {
-            return;
-        };
-        if asm.push(&scratch) == Pushed::JustCapped {
-            tracing::warn!("utterance reached the 10 minute cap; further audio is dropped");
-        }
+        // Short lock; recover from poisoning. Never panic or log here.
+        lock(&data_shared.asm).push(&scratch);
     };
     let on_err = move |e: cpal::Error| {
         tracing::error!(error = %e, "input stream error");
-        err_shared.dead.store(true, Ordering::SeqCst);
+        if err_shared.current_gen.load(Ordering::SeqCst) == epoch {
+            err_shared.dead.store(true, Ordering::SeqCst);
+        }
     };
     device
         .build_input_stream(*config, on_data, on_err, None)
@@ -288,10 +300,9 @@ where
 }
 
 impl Core {
-    /// Open (or reopen) the stream. Caller holds the `slot` lock.
-    fn open(&self, slot: &mut Option<OpenStream>) -> Result<()> {
-        *slot = None; // stop the old stream before reconfiguring buffers
-        let device = find_device(self.cfg.device.as_deref())?;
+    /// Build and start a stream without touching shared state or holding any lock.
+    fn build(&self) -> Result<Built> {
+        let (device, fallback) = find_device(self.cfg.device.as_deref())?;
         let name = device_name(&device);
         let supported = device
             .default_input_config()
@@ -299,46 +310,94 @@ impl Core {
         let format = supported.sample_format();
         let config = supported.config();
         tracing::info!(device = %name, ?config, ?format, "opening input stream");
+        let epoch = self.shared.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let stream = build_stream(&device, &config, format, &self.shared, epoch)?;
+        stream.play().context("starting input stream")?;
+        Ok(Built {
+            open: OpenStream {
+                _stream: stream,
+                name,
+                fallback,
+            },
+            epoch,
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+        })
+    }
 
+    /// Install a built stream, unless an utterance is in progress (then it is dropped).
+    fn install(&self, built: Built) {
+        let mut slot = lock(&self.slot);
+        let mut asm = lock(&self.shared.asm);
+        if asm.recording {
+            tracing::debug!("not swapping input stream while recording");
+            return;
+        }
         let preroll = if self.cfg.keep_open {
             self.cfg.preroll_ms
         } else {
             0
         };
-        lock(&self.shared.asm).configure(
-            config.sample_rate,
-            config.channels,
+        asm.configure(
+            built.sample_rate,
+            built.channels,
             preroll,
             MAX_UTTERANCE_SECS,
         );
         self.shared.dead.store(false, Ordering::SeqCst);
-        let stream = build_stream(&device, &config, format, &self.shared)?;
-        stream.play().context("starting input stream")?;
-        *slot = Some(OpenStream {
-            _stream: stream,
-            name,
-        });
+        self.shared.current_gen.store(built.epoch, Ordering::SeqCst);
+        *slot = Some(built.open); // the old stream is dropped here
+    }
+
+    fn reopen(&self) -> Result<()> {
+        let built = self.build()?;
+        self.install(built);
         Ok(())
     }
 
-    fn is_recording(&self) -> bool {
-        lock(&self.shared.asm).recording
+    fn needs_open(&self) -> bool {
+        lock(&self.slot).is_none() || self.shared.dead.load(Ordering::SeqCst)
     }
 
-    /// Reopen when the stream is missing/dead or the default device changed.
+    /// Whether the background watcher should reopen the stream.
+    fn needs_refresh(&self) -> bool {
+        let (dead, current, fallback) = {
+            let slot = lock(&self.slot);
+            let dead = slot.is_none() || self.shared.dead.load(Ordering::SeqCst);
+            let (name, fb) = slot
+                .as_ref()
+                .map(|s| (Some(s.name.clone()), s.fallback))
+                .unwrap_or((None, false));
+            (dead, name, fb)
+        };
+        if dead {
+            return true;
+        }
+        match &self.cfg.device {
+            None => {
+                let default = default_input_device_name(); // once per poll
+                default.is_some() && default != current
+            }
+            Some(wanted) => fallback && named_device(wanted).is_some(),
+        }
+    }
+
+    /// One watcher poll.
     fn refresh(&self) {
-        let mut slot = lock(&self.slot);
-        if self.is_recording() {
+        if lock(&self.shared.asm).recording || !self.needs_refresh() {
             return;
         }
-        let dead = self.shared.dead.load(Ordering::SeqCst) || slot.is_none();
-        let moved = self.cfg.device.is_none()
-            && slot.as_ref().map(|s| s.name.as_str()) != default_input_device_name().as_deref()
-            && default_input_device_name().is_some();
-        if (dead || moved)
-            && let Err(e) = self.open(&mut slot)
-        {
-            tracing::warn!(error = %e, "reopening input stream failed");
+        match self.reopen() {
+            Ok(()) => {
+                if self.failing.swap(false, Ordering::SeqCst) {
+                    tracing::info!("input stream recovered");
+                }
+            }
+            Err(e) => {
+                if !self.failing.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(error = %e, "reopening input stream failed");
+                }
+            }
         }
     }
 }
@@ -379,12 +438,15 @@ impl Microphone {
             shared: Arc::new(Shared {
                 asm: Mutex::new(Assembler::default()),
                 dead: AtomicBool::new(false),
+                current_gen: AtomicU64::new(0),
+                next_gen: AtomicU64::new(0),
             }),
             slot: Mutex::new(None),
+            failing: AtomicBool::new(false),
         });
         let mut watcher = None;
         if keep_open {
-            core.open(&mut lock(&core.slot))?;
+            core.reopen()?;
             watcher = Some(spawn_watcher(Arc::clone(&core))?);
         }
         Ok(Microphone { core, watcher })
@@ -404,30 +466,41 @@ impl Microphone {
 
 impl AudioSource for Microphone {
     fn start(&mut self) -> Result<()> {
-        let mut slot = lock(&self.core.slot);
-        if slot.is_none() || self.core.shared.dead.load(Ordering::SeqCst) {
-            self.core.open(&mut slot)?;
+        if self.core.needs_open() {
+            self.core.reopen()?; // no lock held while opening
         }
+        let slot = lock(&self.core.slot);
         let mut asm = lock(&self.core.shared.asm);
+        if slot.is_none() {
+            return Err(anyhow!("input stream unavailable"));
+        }
+        if asm.recording {
+            tracing::debug!("start() while already recording; ignored");
+            return Ok(());
+        }
         let reserve = asm.sample_rate as usize * usize::from(asm.channels.max(1)) * RESERVE_SECS;
         asm.begin(reserve);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<Vec<f32>> {
-        let captured = {
+        let (captured, capped) = {
             let mut slot = lock(&self.core.slot);
             let mut asm = lock(&self.core.shared.asm);
             if !asm.recording {
                 return Err(anyhow!("microphone is not recording"));
             }
+            let capped = asm.capped;
             let captured = asm.take();
             drop(asm);
             if !self.core.cfg.keep_open {
                 *slot = None;
             }
-            captured
+            (captured, capped)
         };
+        if capped {
+            tracing::warn!("utterance reached the 10 minute cap; later audio was dropped");
+        }
         to_16k_mono(&captured)
     }
 
@@ -516,12 +589,14 @@ mod tests {
     }
 
     #[test]
-    fn utterance_is_capped_and_reports_once() {
+    fn utterance_is_capped() {
         let mut a = configured(0, 1); // cap = 1000 samples
         a.begin(0);
-        assert_eq!(a.push(&vec![0.5; 900]), Pushed::Ok);
-        assert_eq!(a.push(&vec![0.5; 200]), Pushed::JustCapped);
-        assert_eq!(a.push(&vec![0.5; 200]), Pushed::Ok);
+        a.push(&vec![0.5; 900]);
+        assert!(!a.capped);
+        a.push(&vec![0.5; 200]);
+        assert!(a.capped);
+        a.push(&vec![0.5; 200]);
         assert_eq!(a.take().samples.len(), 1000);
     }
 
