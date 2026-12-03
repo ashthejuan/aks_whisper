@@ -1,0 +1,205 @@
+//! What the app is doing right now, reduced to one status line and one tray glyph.
+//!
+//! Pure data: the UI updater thread owns the mutations, the tray and windows render
+//! [`StatusView`].
+
+use aks_core::PipelineState;
+use serde::Serialize;
+
+/// Longest status line shown in the tray menu; longer messages are cut with an ellipsis.
+const MAX_LINE_CHARS: usize = 64;
+
+/// State of the speech model.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelStatus {
+    /// No model path configured (and no dev default found).
+    Missing,
+    /// Loading on a background thread.
+    Loading { path: String },
+    /// Loaded and handed to the pipeline.
+    Ready { name: String, load_ms: u64 },
+    /// The last load failed.
+    Failed { message: String },
+}
+
+/// Timing of the last inserted transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LastTranscript {
+    pub chars: usize,
+    pub audio_ms: u64,
+    pub stt_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Which tray icon to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Glyph {
+    Idle,
+    Recording,
+    Busy,
+}
+
+/// Everything that feeds the status line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub pipeline: PipelineState,
+    pub model: ModelStatus,
+    pub mic_error: Option<String>,
+    /// Set when the configured hotkey cannot work (bad trigger, hook refused, combo taken).
+    pub hotkey_error: Option<String>,
+    /// Short-lived message (secure input, last error, no speech), with its id for expiry.
+    pub notice: Option<(u64, String)>,
+    pub last: Option<LastTranscript>,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            pipeline: PipelineState::Idle,
+            model: ModelStatus::Missing,
+            mic_error: None,
+            hotkey_error: None,
+            notice: None,
+            last: None,
+        }
+    }
+}
+
+/// Serializable snapshot for the windows (`status` event / `pipeline_state` command).
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusView {
+    pub line: String,
+    pub pipeline: PipelineState,
+    pub model: ModelStatus,
+    pub mic_error: Option<String>,
+    pub hotkey_error: Option<String>,
+    pub notice: Option<String>,
+    pub last: Option<LastTranscript>,
+}
+
+impl Status {
+    /// The one-line summary, most urgent first: an active recording/transcription, then a
+    /// fresh notice, then anything that stops dictation from working, then "Ready".
+    pub fn line(&self) -> String {
+        let line = match &self.pipeline {
+            PipelineState::Recording => "Recording…".to_string(),
+            PipelineState::Transcribing => "Transcribing…".to_string(),
+            PipelineState::Inserting => "Inserting…".to_string(),
+            _ => self.idle_line(),
+        };
+        truncate(&line, MAX_LINE_CHARS)
+    }
+
+    fn idle_line(&self) -> String {
+        if let Some((_, n)) = &self.notice {
+            return n.clone();
+        }
+        match &self.model {
+            ModelStatus::Missing => return "No model — open Settings".into(),
+            ModelStatus::Loading { .. } => return "Loading model…".into(),
+            ModelStatus::Failed { message } => return format!("Model error: {message}"),
+            ModelStatus::Ready { .. } => {}
+        }
+        if let Some(e) = &self.hotkey_error {
+            return format!("Hotkey unavailable: {e}");
+        }
+        if let Some(e) = &self.mic_error {
+            return format!("Microphone unavailable: {e}");
+        }
+        "Ready".into()
+    }
+
+    /// Tray icon for the current pipeline state.
+    pub fn glyph(&self) -> Glyph {
+        match self.pipeline {
+            PipelineState::Recording => Glyph::Recording,
+            PipelineState::Transcribing | PipelineState::Inserting => Glyph::Busy,
+            _ => Glyph::Idle,
+        }
+    }
+
+    /// Snapshot for the UI.
+    pub fn view(&self) -> StatusView {
+        StatusView {
+            line: self.line(),
+            pipeline: self.pipeline.clone(),
+            model: self.model.clone(),
+            mic_error: self.mic_error.clone(),
+            hotkey_error: self.hotkey_error.clone(),
+            notice: self.notice.as_ref().map(|(_, n)| n.clone()),
+            last: self.last,
+        }
+    }
+}
+
+/// Cut `s` to at most `max` characters, ending with `…` when shortened.
+fn truncate(s: &str, max: usize) -> String {
+    let first_line = s.lines().next().unwrap_or_default();
+    if first_line.chars().count() <= max && first_line.len() == s.len() {
+        return s.to_string();
+    }
+    let mut out: String = first_line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> Status {
+        Status {
+            model: ModelStatus::Ready {
+                name: "m".into(),
+                load_ms: 1,
+            },
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn default_is_missing_model() {
+        assert_eq!(Status::default().line(), "No model — open Settings");
+    }
+
+    #[test]
+    fn priority_order() {
+        let mut s = ready();
+        assert_eq!(s.line(), "Ready");
+        s.mic_error = Some("no device".into());
+        assert_eq!(s.line(), "Microphone unavailable: no device");
+        s.hotkey_error = Some("grant Input Monitoring".into());
+        assert!(s.line().starts_with("Hotkey unavailable"));
+        s.model = ModelStatus::Loading { path: "x".into() };
+        assert_eq!(s.line(), "Loading model…");
+        s.notice = Some((1, "Secure input is on".into()));
+        assert_eq!(s.line(), "Secure input is on");
+        s.pipeline = PipelineState::Recording;
+        assert_eq!(s.line(), "Recording…");
+        assert_eq!(s.glyph(), Glyph::Recording);
+        s.pipeline = PipelineState::Inserting;
+        assert_eq!(s.glyph(), Glyph::Busy);
+        s.pipeline = PipelineState::Error("x".into());
+        assert_eq!(s.glyph(), Glyph::Idle);
+    }
+
+    #[test]
+    fn long_lines_are_truncated() {
+        let mut s = ready();
+        s.notice = Some((1, "x".repeat(200)));
+        let line = s.line();
+        assert_eq!(line.chars().count(), MAX_LINE_CHARS);
+        assert!(line.ends_with('…'));
+        s.notice = Some((1, "first\nsecond".into()));
+        assert_eq!(s.line(), "first…");
+    }
+
+    #[test]
+    fn view_serializes() {
+        let v = serde_json::to_value(ready().view()).unwrap_or_default();
+        assert_eq!(v["line"], "Ready");
+        assert_eq!(v["model"]["state"], "ready");
+        assert_eq!(v["pipeline"]["state"], "idle");
+    }
+}

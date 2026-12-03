@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Set up aks_whisper</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-head">
+        <h1>Set up aks_whisper</h1>
+        <p class="lead" id="lead">Hold your hotkey, speak, and release. The text appears where your cursor is. A few permissions make that possible, and nothing you say leaves this computer.</p>
+      </header>
+
+      <section class="chapter" aria-labelledby="h-perms">
+        <h2 id="h-perms">Permissions</h2>
+        <ul class="perm-list" id="perms">
+          <li class="perm" data-perm="microphone">
+            <div>
+              <div class="perm-name">Microphone</div>
+              <p class="perm-desc">Hears you while you hold the hotkey.</p>
+            </div>
+            <div class="perm-actions">
+              <span class="chip" data-chip>Checking…</span>
+              <button type="button" data-grant hidden>Grant</button>
+              <button type="button" class="quiet" data-open hidden>Open Settings</button>
+            </div>
+          </li>
+          <li class="perm" data-perm="accessibility" data-mac-only>
+            <div>
+              <div class="perm-name">Accessibility</div>
+              <p class="perm-desc">Pastes or types the transcript into the app you are using.</p>
+            </div>
+            <div class="perm-actions">
+              <span class="chip" data-chip>Checking…</span>
+              <button type="button" data-grant hidden>Grant</button>
+              <button type="button" class="quiet" data-open hidden>Open Settings</button>
+            </div>
+          </li>
+          <li class="perm" data-perm="input_monitoring" data-mac-only>
+            <div>
+              <div class="perm-name">Input Monitoring</div>
+              <p class="perm-desc">Notices when you press and release the hotkey, and Escape to cancel.</p>
+            </div>
+            <div class="perm-actions">
+              <span class="chip" data-chip>Checking…</span>
+              <button type="button" data-grant hidden>Grant</button>
+              <button type="button" class="quiet" data-open hidden>Open Settings</button>
+            </div>
+          </li>
+        </ul>
+        <p class="msg" id="perm-msg" aria-live="polite"></p>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-notes">
+        <h2 id="h-notes">Good to know</h2>
+        <div data-mac-only>
+          <p class="note"><strong>Secure input.</strong> While a password field is focused, macOS hides keystrokes from other apps. Dictation pauses until you leave the field. <span class="chip is-needed" id="secure-chip" hidden>On right now</span></p>
+          <p class="note">If you granted Input Monitoring and the hotkey still does not respond, quit aks_whisper from the menu bar and open it again.</p>
+        </div>
+        <div data-windows-only hidden>
+          <p class="note"><strong>Administrator windows.</strong> Windows does not let ordinary apps type into programs running as administrator. Dictation will not reach those windows unless aks_whisper also runs as administrator.</p>
+          <p class="note">If dictation records silence, check that microphone access is on for desktop apps in Windows privacy settings.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="bar">
+      <div class="status" role="status" aria-live="polite">
+        <span class="dot" id="hook-dot"></span>
+        <span class="status-text" id="hook-text">Checking the hotkey…</span>
+      </div>
+      <button type="button" id="settings">App settings…</button>
+      <button type="button" class="primary" id="done">Done</button>
+    </footer>
+
+    <script src="common.js"></script>
+    <script src="onboarding.js"></script>
+  </body>
+</html>

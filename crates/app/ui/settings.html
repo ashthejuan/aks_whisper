@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>aks_whisper Settings</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <form id="form" class="page" novalidate>
+      <header class="page-head">
+        <h1>Settings</h1>
+        <p class="lead">Hold your hotkey, speak, and release. The text is typed where your cursor is. Everything runs on this computer.</p>
+      </header>
+
+      <section class="chapter" aria-labelledby="h-model">
+        <h2 id="h-model">Speech model</h2>
+        <div class="field">
+          <label for="model-path">Model file</label>
+          <div class="row">
+            <input class="grow" type="text" id="model-path" spellcheck="false" autocomplete="off"
+              placeholder="/path/to/ggml-large-v3-turbo-q5_0.bin" aria-describedby="model-status model-hint" />
+            <button type="button" id="browse">Browse…</button>
+          </div>
+          <p class="msg" id="model-status" role="status"></p>
+          <p class="hint" id="model-hint">A Whisper model in ggml format (<code>.bin</code>). Changing it reloads the model in the background; dictation keeps working with the old one until the new one is ready.</p>
+        </div>
+        <div class="field">
+          <label for="language">Language</label>
+          <input type="text" id="language" spellcheck="false" autocomplete="off" placeholder="en"
+            aria-describedby="language-hint" />
+          <p class="hint" id="language-hint">A language code such as <code>en</code> or <code>de</code>, or <code>auto</code> to detect it each time. A fixed language is faster and more accurate.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="use-gpu" aria-describedby="gpu-hint" />
+          <label for="use-gpu">Use the GPU</label>
+          <p class="hint" id="gpu-hint">Much faster when available. Turn off only if transcription fails or the computer has no supported GPU.</p>
+        </div>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-hotkey">
+        <h2 id="h-hotkey">Hotkey</h2>
+        <div class="field">
+          <label for="hotkey">Shortcut</label>
+          <div class="row">
+            <input class="grow" type="text" id="hotkey" spellcheck="false" autocomplete="off"
+              aria-describedby="hotkey-msg hotkey-hint" />
+            <button type="button" id="record" aria-pressed="false">Record shortcut</button>
+          </div>
+          <p class="msg" id="hotkey-msg" aria-live="polite"></p>
+          <p class="hint" id="hotkey-hint">A single modifier such as <code>RightOption</code> or <code>RightCtrl</code>, or a combination such as <code>Ctrl+Shift+Space</code>. Press Escape to cancel a dictation.</p>
+        </div>
+        <div class="field">
+          <span class="label" id="mode-label">Mode</span>
+          <fieldset class="segmented" role="radiogroup" aria-labelledby="mode-label" aria-describedby="mode-hint">
+            <input type="radio" name="mode" id="mode-ptt" value="push_to_talk" />
+            <label for="mode-ptt">Hold to talk</label>
+            <input type="radio" name="mode" id="mode-toggle" value="toggle" />
+            <label for="mode-toggle">Press to toggle</label>
+          </fieldset>
+          <p class="hint" id="mode-hint">Hold to talk records while the key is down. Toggle starts on the first press and inserts on the second.</p>
+        </div>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-mic">
+        <h2 id="h-mic">Microphone</h2>
+        <div class="field">
+          <label for="device">Input device</label>
+          <select id="device" aria-describedby="device-msg"></select>
+          <p class="msg" id="device-msg"></p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="keep-open" aria-describedby="keep-open-hint" />
+          <label for="keep-open">Keep the microphone open</label>
+          <p class="hint" id="keep-open-hint">Keeps a short buffer so your first word is never cut off. The system's microphone indicator stays on while the app runs.</p>
+        </div>
+        <div class="field">
+          <label for="min-duration">Ignore presses shorter than</label>
+          <div class="row">
+            <input type="number" id="min-duration" min="0" max="5000" step="50" aria-describedby="min-duration-msg min-duration-hint" />
+            <span class="unit">ms</span>
+          </div>
+          <p class="msg" id="min-duration-msg"></p>
+          <p class="hint" id="min-duration-hint">Accidental taps of the hotkey are discarded instead of transcribed.</p>
+        </div>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-insert">
+        <h2 id="h-insert">Inserting text</h2>
+        <div class="field">
+          <span class="label" id="method-label">Method</span>
+          <fieldset class="segmented" role="radiogroup" aria-labelledby="method-label" aria-describedby="method-hint">
+            <input type="radio" name="method" id="method-paste" value="paste" />
+            <label for="method-paste">Paste</label>
+            <input type="radio" name="method" id="method-type" value="type" />
+            <label for="method-type">Type</label>
+          </fieldset>
+          <p class="hint" id="method-hint">Paste is instant and restores your clipboard afterwards. Type is slower but works in apps that block pasting.</p>
+        </div>
+        <div class="field">
+          <label for="restore-delay">Restore the clipboard after</label>
+          <div class="row">
+            <input type="number" id="restore-delay" min="0" max="5000" step="10" aria-describedby="restore-delay-msg restore-delay-hint" />
+            <span class="unit">ms</span>
+          </div>
+          <p class="msg" id="restore-delay-msg"></p>
+          <p class="hint" id="restore-delay-hint">Raise this if some apps paste your old clipboard instead of the transcript.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="trailing-space" aria-describedby="trailing-space-hint" />
+          <label for="trailing-space">Add a space after the text</label>
+          <p class="hint" id="trailing-space-hint">Useful when you dictate several sentences in a row.</p>
+        </div>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-feedback">
+        <h2 id="h-feedback">Feedback</h2>
+        <div class="field check">
+          <input type="checkbox" id="sound-cues" aria-describedby="sound-cues-hint" />
+          <label for="sound-cues">Play sounds when recording starts and stops</label>
+          <p class="hint" id="sound-cues-hint">Short system sounds. The tray icon always shows the current state.</p>
+        </div>
+        <div class="field" id="permissions-field" hidden>
+          <button type="button" id="open-permissions">Review permissions…</button>
+        </div>
+      </section>
+    </form>
+
+    <footer class="bar">
+      <div class="status" role="status" aria-live="polite">
+        <span class="dot" id="status-dot"></span>
+        <span class="status-text" id="status-text">Loading…</span>
+        <span class="status-meta" id="status-meta"></span>
+      </div>
+      <span class="save-msg" id="save-msg" aria-live="polite"></span>
+      <button type="submit" form="form" class="primary" id="save" disabled>Save</button>
+    </footer>
+
+    <script src="common.js"></script>
+    <script src="settings.js"></script>
+  </body>
+</html>
