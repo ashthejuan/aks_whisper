@@ -63,6 +63,11 @@ jobs:
   windows-vulkan:
     name: Windows (x64, Vulkan build)
     runs-on: windows-latest
+    env:
+      # whisper.cpp's nested CMake project for the Vulkan shader generator builds paths
+      # that exceed Windows' 260-char limit under the default target dir (FileTracker
+      # FTK1011). Keep the target dir short.
+      CARGO_TARGET_DIR: D:\t
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

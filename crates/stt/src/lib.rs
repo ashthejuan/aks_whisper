@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-use aks_core::{SttEngine, SttOpts};
+use aks_core::{AbortFlag, SttEngine, SttOpts};
 use anyhow::{Context, Result, anyhow};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -196,6 +196,13 @@ fn check_opts(opts: &SttOpts) -> Result<()> {
     Ok(())
 }
 
+/// C trampoline for whisper's abort callback. `user_data` is a `*const AbortFlag`.
+unsafe extern "C" fn abort_trampoline(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: see `build_params`; the pointer is a live `&AbortFlag` for the whole call.
+    let flag = unsafe { &*user_data.cast::<AbortFlag>() };
+    flag.is_aborted()
+}
+
 fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     p.set_n_threads(thread_count(opts));
@@ -215,6 +222,24 @@ fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     if let Some(prompt) = opts.initial_prompt.as_deref().filter(|s| !s.is_empty()) {
         p.set_initial_prompt(prompt);
     }
+    // Abort is polled by whisper.cpp between decoder steps and encoder graph nodes on ggml
+    // backends. A Core ML encode is a single opaque call and cannot be interrupted mid-run;
+    // the abort takes effect once it returns.
+    //
+    // We do not use whisper-rs 0.16's `set_abort_callback_safe`: its trampoline casts the
+    // user data to the closure type while the data is really a `Box<dyn FnMut>`, which is
+    // undefined behavior and made every encode "fail" with error -6. Instead the user data
+    // points at the caller's `AbortFlag`, which `opts` keeps alive for the whole `full()`
+    // call. Nothing is boxed or leaked.
+    if let Some(flag) = opts.abort.as_ref() {
+        // SAFETY: `flag` is borrowed from `opts` (lifetime 'a), which outlives the returned
+        // params; the trampoline only reads through the pointer (atomic load) and never
+        // mutates it; `whisper_full` runs on the calling thread within that lifetime.
+        unsafe {
+            p.set_abort_callback(Some(abort_trampoline));
+            p.set_abort_callback_user_data(std::ptr::from_ref(flag).cast_mut().cast());
+        }
+    }
     p
 }
 
@@ -233,6 +258,9 @@ impl SttEngine for WhisperCppEngine {
         state
             .full(build_params(opts, audio_ctx), pcm_16k_mono)
             .context("whisper inference failed")?;
+        if opts.abort.as_ref().is_some_and(AbortFlag::is_aborted) {
+            return Err(anyhow!("transcription cancelled"));
+        }
         let mut text = String::new();
         for seg in state.as_iter() {
             let s = seg.to_str_lossy().context("invalid segment text")?;

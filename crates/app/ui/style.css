@@ -1,0 +1,531 @@
+/* aks_whisper — shared stylesheet for the settings and onboarding windows.
+   Neutral black/white foundation with alpha ink rungs; semantic colour only for state. */
+
+:root {
+  color-scheme: light dark;
+
+  --canvas: #ffffff;
+  --ink: #000000;
+  --ink-2: rgb(0 0 0 / 64%);   /* supporting text */
+  --ink-3: rgb(0 0 0 / 56%);   /* hints and metadata (lifted for reading contrast) */
+  --border: rgb(0 0 0 / 10%);
+  --border-strong: rgb(0 0 0 / 18%);
+  --hover: rgb(0 0 0 / 5%);
+  --pressed: rgb(0 0 0 / 9%);
+  --control: rgb(0 0 0 / 5%);  /* resting fill of secondary buttons */
+  --on-ink: #ffffff;
+
+  --ok: #1a7f37;
+  --warn: #8a5a00;
+  --error: #c4231c;
+  --rec: #d1242f;
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --radius: 8px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0a0a0a;
+    --ink: #ffffff;
+    --ink-2: rgb(255 255 255 / 56%);
+    --ink-3: rgb(255 255 255 / 46%);
+    --border: rgb(255 255 255 / 11%);
+    --border-strong: rgb(255 255 255 / 20%);
+    --hover: rgb(255 255 255 / 9%);
+    --pressed: rgb(255 255 255 / 14%);
+    --control: rgb(255 255 255 / 9%);
+    --on-ink: #0a0a0a;
+
+    --ok: #4ac26b;
+    --warn: #d6a137;
+    --error: #ff7b72;
+    --rec: #ff6b6b;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 400 14px/1.5 var(--font);
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+/* ---------- page structure ---------- */
+
+.page {
+  flex: 1;
+  overflow-y: auto;
+  padding: 32px 40px 40px;
+}
+
+.page-head {
+  margin-bottom: 32px;
+}
+
+h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+}
+
+.lead {
+  margin: 0;
+  max-width: 60ch;
+  color: var(--ink-2);
+}
+
+/* A chapter: heading close to its fields, generous space before the next chapter. */
+.chapter {
+  margin: 0 0 40px;
+}
+
+.chapter:last-child {
+  margin-bottom: 0;
+}
+
+h2 {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.field {
+  margin: 0 0 20px;
+}
+
+.field:last-child {
+  margin-bottom: 0;
+}
+
+.field > label,
+.field > .label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.hint,
+.msg,
+.perm-desc,
+.note,
+.status-text,
+.save-msg {
+  /* Hints and errors can be copied (e.g. a model error message). */
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
+}
+
+.hint {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-3);
+  max-width: 62ch;
+}
+
+.hint code,
+.lead code {
+  font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.row > .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- inline messages ---------- */
+
+.msg {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.msg:empty {
+  display: none;
+}
+
+.msg.is-error {
+  color: var(--error);
+}
+
+.msg.is-warn {
+  color: var(--warn);
+}
+
+.msg.is-ok {
+  color: var(--ok);
+}
+
+/* ---------- controls ---------- */
+
+input[type="text"],
+input[type="number"],
+select {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  color: var(--ink);
+  font: inherit;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+input[type="number"] {
+  width: 120px;
+}
+
+input::placeholder {
+  color: var(--ink-3);
+}
+
+input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+select {
+  appearance: none;
+  padding-right: 32px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%),
+    linear-gradient(135deg, var(--ink-2) 50%, transparent 50%);
+  background-position: calc(100% - 16px) 14px, calc(100% - 11px) 14px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.unit {
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+button {
+  height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--control);
+  color: var(--ink);
+  font: 500 13px/1 var(--font);
+  white-space: nowrap;
+  cursor: default;
+  transition: transform 160ms var(--ease-out), background-color 120ms ease;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.97);
+  background: var(--pressed);
+}
+
+/* Disabled: quieter alpha ink and fill, never `opacity` (which fades contrast unevenly). */
+button:disabled {
+  background: var(--hover);
+  color: var(--ink-3);
+}
+
+button.primary:disabled {
+  background: var(--pressed);
+  color: var(--ink-3);
+}
+
+button.primary {
+  background: var(--ink);
+  color: var(--on-ink);
+  min-width: 88px;
+}
+
+button.primary:active:not(:disabled) {
+  background: var(--ink);
+}
+
+button.quiet {
+  background: transparent;
+  color: var(--ink-2);
+  padding: 0 8px;
+}
+
+button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled):not(.primary):not([aria-pressed="true"]) {
+    background: var(--pressed);
+  }
+  button.quiet:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+  }
+}
+
+:focus {
+  outline: none;
+}
+
+:focus-visible,
+input[type="text"]:focus,
+input[type="number"]:focus,
+select:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* Checkbox rows: control, label, hint underneath. */
+.check {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  column-gap: 10px;
+  align-items: start;
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--ink);
+}
+
+.check label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.check .hint {
+  grid-column: 2;
+  margin-top: 2px;
+}
+
+/* Segmented control built from radios (keyboard: arrows move within the group). */
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--control);
+}
+
+.segmented input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+}
+
+.segmented label {
+  padding: 5px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.segmented input:checked + label {
+  background: var(--canvas);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.segmented input:focus-visible + label {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+/* ---------- status chips and dots ---------- */
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--control);
+  color: var(--ink-2);
+}
+
+.chip::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.chip.is-ok {
+  color: var(--ok);
+}
+
+.chip.is-needed {
+  color: var(--warn);
+}
+
+.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.dot.is-ready {
+  background: var(--ok);
+}
+
+.dot.is-recording {
+  background: var(--rec);
+}
+
+.dot.is-busy {
+  background: var(--ink);
+}
+
+.dot.is-problem {
+  background: var(--warn);
+}
+
+/* ---------- footer action bar ---------- */
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 40px;
+  border-top: 1px solid var(--border);
+  background: var(--canvas);
+}
+
+.bar .status {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.status-meta {
+  color: var(--ink-3);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.bar .save-msg {
+  font-size: 12.5px;
+  color: var(--ink-2);
+  max-width: 220px;
+  text-align: right;
+}
+
+.bar .save-msg.is-error {
+  color: var(--error);
+}
+
+.bar .save-msg.is-warn {
+  color: var(--warn);
+}
+
+/* ---------- onboarding permission list ---------- */
+
+.perm-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.perm {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 16px;
+  row-gap: 8px;
+  align-items: center;
+  padding: 16px 0;
+}
+
+.perm + .perm {
+  border-top: 1px solid var(--border);
+}
+
+.perm-name {
+  font-weight: 500;
+  font-size: 14px;
+}
+
+.perm-desc {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.perm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.note {
+  margin: 0;
+  max-width: 62ch;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.note + .note {
+  margin-top: 8px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  .segmented label {
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  button:active:not(:disabled) {
+    transform: none;
+  }
+}
