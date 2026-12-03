@@ -1,7 +1,33 @@
 //! Shared types and traits for aks_whisper.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Sample rate (Hz) expected by STT engines.
 pub const SAMPLE_RATE: u32 = 16_000;
+
+/// Cooperative cancellation flag shared between the pipeline worker and whoever
+/// cancels (hotkey thread, UI). Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub struct AbortFlag(Arc<AtomicBool>);
+
+impl AbortFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Request cancellation.
+    pub fn abort(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    /// Whether cancellation was requested.
+    pub fn is_aborted(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+    /// Clear the flag before starting a new utterance.
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Options for a single transcription call.
 #[derive(Debug, Clone)]
@@ -12,6 +38,8 @@ pub struct SttOpts {
     pub n_threads: Option<usize>,
     /// Optional prompt to bias the decoder (names, jargon).
     pub initial_prompt: Option<String>,
+    /// When set and aborted, the engine should stop as soon as it can and return an error.
+    pub abort: Option<AbortFlag>,
 }
 
 impl Default for SttOpts {
@@ -20,6 +48,7 @@ impl Default for SttOpts {
             language: Some("en".to_string()),
             n_threads: None,
             initial_prompt: None,
+            abort: None,
         }
     }
 }
@@ -33,6 +62,31 @@ pub trait SttEngine: Send + Sync {
     fn transcribe(&self, pcm_16k_mono: &[f32], opts: &SttOpts) -> anyhow::Result<String>;
 }
 
+/// A microphone (or test double) that the pipeline worker starts and stops.
+///
+/// Implementations capture on their own thread (e.g. the cpal callback); these calls must
+/// return quickly.
+pub trait AudioSource: Send {
+    /// Begin an utterance. Audio from the pre-roll buffer (if any) is included.
+    fn start(&mut self) -> anyhow::Result<()>;
+    /// End the utterance and return it as 16 kHz mono f32.
+    fn stop(&mut self) -> anyhow::Result<Vec<f32>>;
+    /// End the utterance and discard it.
+    fn abort(&mut self);
+}
+
+/// Voice-activity detection used to trim silence before STT.
+pub trait Vad: Send {
+    /// Return the sub-slice of `pcm_16k_mono` that contains speech (with a little padding),
+    /// or `None` when there is no speech at all (the pipeline then skips STT).
+    fn trim<'a>(&self, pcm_16k_mono: &'a [f32]) -> Option<&'a [f32]>;
+}
+
+/// Where the final text goes (paste into the focused field, or a test double).
+pub trait TextSink: Send {
+    fn insert(&mut self, text: &str) -> anyhow::Result<()>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,6 +95,17 @@ mod tests {
     fn default_opts_are_english() {
         let o = SttOpts::default();
         assert_eq!(o.language.as_deref(), Some("en"));
-        assert!(o.n_threads.is_none() && o.initial_prompt.is_none());
+        assert!(o.n_threads.is_none() && o.initial_prompt.is_none() && o.abort.is_none());
+    }
+
+    #[test]
+    fn abort_flag_is_shared_between_clones() {
+        let a = AbortFlag::new();
+        let b = a.clone();
+        assert!(!b.is_aborted());
+        a.abort();
+        assert!(b.is_aborted());
+        b.reset();
+        assert!(!a.is_aborted());
     }
 }
