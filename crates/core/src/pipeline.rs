@@ -54,6 +54,8 @@ pub enum Command {
     ReplaceAudio(Box<dyn AudioSource>),
     /// Swap the text sink. Deferred while recording.
     ReplaceSink(Box<dyn TextSink>),
+    /// Swap the voice-activity detector. Deferred while recording.
+    ReplaceVad(Box<dyn Vad>),
     /// Update runtime options.
     SetOptions(PipelineOptions),
     /// Stop the worker thread.
@@ -104,6 +106,8 @@ pub enum PipelineEvent {
     ModelError {
         message: String,
     },
+    /// A recording was refused because no speech model is loaded (yet). Nothing is recorded.
+    ModelNotReady,
     /// The transcript could not be inserted; `text` is kept so the UI can offer it. The state
     /// then returns to `Idle` (no `Error` state is emitted for this).
     InsertFailed {
@@ -285,6 +289,11 @@ impl Worker {
     fn recover_from_panic(&mut self) {
         self.recording_since = None;
         let _ = catch_unwind(AssertUnwindSafe(|| self.audio.abort()));
+        // Swaps deferred during the failed recording must not be lost. Apply them one by
+        // one so a panicking swap only drops itself.
+        for cmd in std::mem::take(&mut self.deferred) {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.apply_swap(cmd)));
+        }
         self.busy_until = Instant::now();
         self.set_state(PipelineState::Idle);
     }
@@ -316,7 +325,8 @@ impl Worker {
         true
     }
 
-    /// Apply a LoadModel / SetEngine / UnloadModel / ReplaceAudio / ReplaceSink command.
+    /// Apply a LoadModel / SetEngine / UnloadModel / ReplaceAudio / ReplaceSink / ReplaceVad
+    /// command.
     fn apply_swap(&mut self, cmd: Command) {
         match cmd {
             Command::LoadModel(loader) => self.load_model(loader),
@@ -324,6 +334,7 @@ impl Worker {
             Command::UnloadModel => self.engine = None,
             Command::ReplaceAudio(a) => self.audio = a,
             Command::ReplaceSink(s) => self.sink = s,
+            Command::ReplaceVad(v) => self.vad = v,
             _ => {}
         }
     }
@@ -379,6 +390,12 @@ impl Worker {
 
     fn on_start(&mut self) {
         if self.recording_since.is_some() || *lock(&self.state) != PipelineState::Idle {
+            return;
+        }
+        // Recording without a model would only fail after the user finished speaking.
+        if self.engine.is_none() {
+            self.busy_until = Instant::now();
+            self.emit(PipelineEvent::ModelNotReady);
             return;
         }
         self.abort.reset();
@@ -754,12 +771,16 @@ mod tests {
     }
 
     #[test]
-    fn no_model_is_error() {
+    fn no_model_refuses_start() {
         let f = fixture();
         f.h.start();
+        f.wait(|e| *e == PipelineEvent::ModelNotReady);
         f.h.stop();
-        f.wait_state(PipelineState::Error("no speech model loaded".into()));
-        f.wait_state(PipelineState::Idle);
+        assert_eq!(f.h.state(), PipelineState::Idle);
+        assert!(
+            f.audio_log().is_empty(),
+            "nothing is recorded without a model"
+        );
         assert!(f.sink_log().is_empty());
         f.h.shutdown();
     }
@@ -782,6 +803,7 @@ mod tests {
     #[test]
     fn audio_start_error() {
         let f = fixture_with(true, true, opts(0));
+        f.load(text_engine("x"));
         f.h.start();
         let e = f.wait(|e| matches!(e, PipelineEvent::State(PipelineState::Error(_))));
         assert!(format!("{e:?}").contains("no mic"));
@@ -858,8 +880,7 @@ mod tests {
         );
         f.h.send(Command::UnloadModel);
         f.h.start();
-        f.h.stop();
-        f.wait_state(PipelineState::Error("no speech model loaded".into()));
+        f.wait(|e| *e == PipelineEvent::ModelNotReady);
         f.h.shutdown();
     }
 
@@ -960,8 +981,7 @@ mod tests {
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
         f.wait_state(PipelineState::Idle);
         f.h.start();
-        f.h.stop();
-        f.wait_state(PipelineState::Error("no speech model loaded".into()));
+        f.wait(|e| *e == PipelineEvent::ModelNotReady);
         f.h.shutdown();
     }
 
@@ -1036,6 +1056,42 @@ mod tests {
     }
 
     #[test]
+    fn panic_recovery_applies_deferred_swaps() {
+        let f = fixture();
+        f.load(engine("p", |_| panic!("engine blew up")));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        let new_sink: Log = Arc::default();
+        f.h.send(Command::ReplaceSink(Box::new(MockSink(Arc::clone(
+            &new_sink,
+        )))));
+        f.h.send(Command::SetEngine(
+            Box::new(FnEngine("ok", |_| Ok("ok".into()))),
+            1,
+        ));
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::ModelLoaded { name, .. } if name == "ok"));
+        f.wait_state(PipelineState::Idle);
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(lock(&new_sink).clone(), ["ok"]);
+        assert!(f.sink_log().is_empty());
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn replace_vad() {
+        let f = fixture();
+        f.load(text_engine("x"));
+        f.h.send(Command::ReplaceVad(Box::new(MockVad(false))));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| *e == PipelineEvent::NoSpeech);
+        f.h.shutdown();
+    }
+
+    #[test]
     fn max_duration_auto_stops() {
         let mut o = opts(0);
         o.max_duration = Duration::from_millis(20);
@@ -1050,6 +1106,7 @@ mod tests {
     #[test]
     fn shutdown_publishes_idle() {
         let f = fixture();
+        f.load(text_engine("x"));
         f.h.start();
         f.wait_state(PipelineState::Recording);
         f.h.clone().shutdown();

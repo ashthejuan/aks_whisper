@@ -1,5 +1,10 @@
 //! Optional start/stop sound cues, using the OS's built-in sounds (no audio dependencies).
 //! Playing never blocks the caller.
+//!
+//! The start cue plays as recording begins, so the microphone can pick it up. It is played
+//! quietly on macOS, and while cues are on the VAD needs a longer speech run (see
+//! `settings::vad_config`), so a cue alone counts as "no speech" rather than a transcript.
+//! The stop cue plays after the recording has ended and is never captured.
 
 use tauri::AppHandle;
 
@@ -23,6 +28,9 @@ mod imp {
 
     use super::Cue;
 
+    /// Quiet enough to be heard without dominating the microphone.
+    const CUE_VOLUME: f32 = 0.35;
+
     pub fn play(app: &AppHandle, cue: Cue) {
         let name = match cue {
             Cue::Start => "Tink",
@@ -32,6 +40,7 @@ mod imp {
         let _ = app.run_on_main_thread(move || {
             if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
                 // `soundNamed` returns a cached instance that stays alive while playing.
+                sound.setVolume(CUE_VOLUME);
                 let _ = sound.play();
             }
         });
@@ -41,7 +50,8 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use tauri::AppHandle;
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK, MessageBeep};
+    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
 
     use super::Cue;
 

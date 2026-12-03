@@ -58,6 +58,8 @@ pub struct Status {
     pub pipeline: PipelineState,
     pub model: ModelStatus,
     pub mic_error: Option<String>,
+    /// The OS denied microphone access (macOS).
+    pub mic_denied: bool,
     /// Set when the configured hotkey cannot work (bad trigger, hook refused, combo taken).
     pub hotkey_error: Option<String>,
     /// Sticky: shown until the condition clears (re-checked by the UI thread).
@@ -73,6 +75,7 @@ impl Default for Status {
             pipeline: PipelineState::Idle,
             model: ModelStatus::Missing,
             mic_error: None,
+            mic_denied: false,
             hotkey_error: None,
             insert_problem: None,
             notice: None,
@@ -88,6 +91,7 @@ pub struct StatusView {
     pub pipeline: PipelineState,
     pub model: ModelStatus,
     pub mic_error: Option<String>,
+    pub mic_denied: bool,
     pub hotkey_error: Option<String>,
     pub insert_problem: Option<InsertProblem>,
     pub notice: Option<String>,
@@ -130,6 +134,9 @@ impl Status {
         if let Some(e) = &self.hotkey_error {
             return format!("Hotkey unavailable: {e}");
         }
+        if self.mic_denied {
+            return "Microphone permission needed — open Permissions…".into();
+        }
         if let Some(e) = &self.mic_error {
             return format!("Microphone unavailable: {e}");
         }
@@ -144,6 +151,7 @@ impl Status {
                 ModelStatus::Missing | ModelStatus::Failed { .. }
             )
             || self.hotkey_error.is_some()
+            || self.mic_denied
             || self.mic_error.is_some()
     }
 
@@ -164,6 +172,7 @@ impl Status {
             pipeline: self.pipeline.clone(),
             model: self.model.clone(),
             mic_error: self.mic_error.clone(),
+            mic_denied: self.mic_denied,
             hotkey_error: self.hotkey_error.clone(),
             insert_problem: self.insert_problem,
             notice: self.notice.as_ref().map(|(_, n)| n.clone()),
@@ -208,6 +217,8 @@ mod tests {
         assert_eq!(s.line(), "Ready");
         s.mic_error = Some("no device".into());
         assert_eq!(s.line(), "Microphone unavailable: no device");
+        s.mic_denied = true;
+        assert_eq!(s.line(), "Microphone permission needed — open Permissions…");
         s.hotkey_error = Some("grant Input Monitoring".into());
         assert!(s.line().starts_with("Hotkey unavailable"));
         s.model = ModelStatus::Loading { path: "x".into() };

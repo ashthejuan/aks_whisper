@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use aks_audio::EnergyVad;
+use aks_core::HotkeyConfig;
 use aks_core::{
     Command, Config, InsertFailure, Pipeline, PipelineEvent, PipelineHandle, PipelineState, Trigger,
 };
@@ -68,6 +69,8 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct ModelGen {
     pub requested: u64,
     pub handed: u64,
+    /// Name and load time of the engine the pipeline is running, if any.
+    pub loaded: Option<(String, u64)>,
 }
 
 /// Shared app state (`app.state::<AppState>()`).
@@ -89,6 +92,8 @@ pub struct AppState {
     pub hotkey_ctx: Arc<HotkeyCtx>,
     pub model_gen: Mutex<ModelGen>,
     last_hook_retry: Mutex<Option<Instant>>,
+    /// Last seen microphone permission, to rebuild the mic when it becomes granted.
+    mic_perm: Mutex<Option<PermissionState>>,
     pub ui: UiSender,
 }
 
@@ -122,7 +127,7 @@ impl AppState {
 
     /// Apply a hotkey config: prepare under the lock, start the hook outside it, then
     /// register the combo. Returns the problem to show, if the hotkey cannot work.
-    pub fn apply_hotkeys(&self, cfg: &aks_core::HotkeyConfig) -> Result<(), String> {
+    pub fn apply_hotkeys(&self, cfg: &HotkeyConfig) -> Result<(), String> {
         let (combo, request) = {
             let mut hk = lock(&self.hotkeys);
             (hk.prepare(cfg), hk.hook_request())
@@ -144,6 +149,44 @@ impl AppState {
             }
             None => hook,
         }
+    }
+
+    /// Re-evaluate OS conditions: sticky insert problems, microphone permission (rebuilding
+    /// the mic once it is granted) and the key hook (retried, throttled, once Input
+    /// Monitoring allows it). Called by the UI thread every couple of seconds and by the
+    /// onboarding poll. Returns whether the status changed.
+    pub fn periodic_checks(&self) -> bool {
+        let perms = permissions::status();
+        let mut changed = recheck_problem(self);
+        changed |= self.check_mic_permission(perms.microphone);
+        let hook_down = !lock(&self.hotkeys).hook_running();
+        if hook_down
+            && matches!(
+                perms.input_monitoring,
+                PermissionState::Granted | PermissionState::NotApplicable
+            )
+        {
+            self.retry_hook();
+        }
+        changed
+    }
+
+    /// Track the microphone permission. A stream opened before access was granted delivers
+    /// silence, so on a change to Granted the mic is rebuilt and swapped in.
+    fn check_mic_permission(&self, now: PermissionState) -> bool {
+        let before = lock(&self.mic_perm).replace(now);
+        if before == Some(now) {
+            return false;
+        }
+        tracing::info!(?before, ?now, "microphone permission changed");
+        if now == PermissionState::Granted && before.is_some() {
+            let cfg = lock(&self.config).clone();
+            let (mic, err) = LazyMic::new(settings::mic_config(&cfg), self.ui.clone());
+            self.pipeline.send(Command::ReplaceAudio(Box::new(mic)));
+            lock(&self.status).mic_error = err;
+        }
+        lock(&self.status).mic_denied = now == PermissionState::Denied;
+        true
     }
 
     /// Start the key hook if it is not running (e.g. after Input Monitoring was granted).
@@ -178,10 +221,18 @@ fn missing(p: PermissionState) -> bool {
 /// Whether to open onboarding automatically: a required permission is missing.
 /// Input Monitoring is required only when the trigger is a single modifier (combos work
 /// without it; it then only adds Escape-to-cancel).
-pub fn needs_onboarding(perms: &PermissionStatus, trigger_is_modifier: bool) -> bool {
+///
+/// Until the user has pressed Done once (`onboarding_done`), a missing Input Monitoring also
+/// opens it even for a combo trigger, so first-time users see the optional permission;
+/// after Done, only required permissions do.
+pub fn needs_onboarding(
+    perms: &PermissionStatus,
+    trigger_is_modifier: bool,
+    onboarding_done: bool,
+) -> bool {
     missing(perms.microphone)
         || missing(perms.accessibility)
-        || (trigger_is_modifier && missing(perms.input_monitoring))
+        || ((trigger_is_modifier || !onboarding_done) && missing(perms.input_monitoring))
 }
 
 /// Config file location: `$AKS_CONFIG` if set (tests, smoke runs), else the OS default.
@@ -225,7 +276,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let events = ui_tx.clone();
     let pipeline = Pipeline::spawn(
         Box::new(mic),
-        Box::new(EnergyVad::default()),
+        Box::new(EnergyVad::new(settings::vad_config(&config))),
         Box::new(AppSink::new(settings::insert_options(&config))),
         settings::pipeline_options(&config),
         move |ev| {
@@ -241,7 +292,8 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         Trigger::parse(&hotkey_cfg.trigger),
         Ok(Trigger::Modifier(_))
     );
-    let show_onboarding = needs_onboarding(&permissions::status(), is_modifier);
+    let perms = permissions::status();
+    let show_onboarding = needs_onboarding(&perms, is_modifier, config.ui.onboarding_done);
     app.manage(AppState {
         config: Mutex::new(config),
         config_path,
@@ -250,6 +302,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         pipeline,
         status: Mutex::new(Status {
             mic_error,
+            mic_denied: perms.microphone == PermissionState::Denied,
             ..Status::default()
         }),
         last_text: Mutex::new(None),
@@ -257,6 +310,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         hotkey_ctx,
         model_gen: Mutex::new(ModelGen::default()),
         last_hook_retry: Mutex::new(None),
+        mic_perm: Mutex::new(Some(perms.microphone)),
         ui: ui_tx.clone(),
     });
 
@@ -303,8 +357,13 @@ pub fn apply_config(app: &AppHandle, incoming: &Config) -> Result<Vec<String>, S
         let mut cfg = lock(&state.config);
         let merged = settings::merge_owned(&cfg, incoming);
         settings::validate(&merged)?;
-        let old = settings::effective(&cfg, state.dev_model.as_deref());
-        let changes = settings::diff(&old, &merged);
+        // Compare what the app actually uses, so clearing the model field while the dev
+        // default is in effect does not reload the same file.
+        let dev = state.dev_model.as_deref();
+        let changes = settings::diff(
+            &settings::effective(&cfg, dev),
+            &settings::effective(&merged, dev),
+        );
         merged.save(&path).map_err(|e| format!("{e:#}"))?;
         *cfg = merged.clone();
         (merged, changes)
@@ -319,6 +378,10 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         state
             .pipeline
             .send(Command::SetOptions(settings::pipeline_options(cfg)));
+    }
+    if ch.vad {
+        let vad = EnergyVad::new(settings::vad_config(cfg));
+        state.pipeline.send(Command::ReplaceVad(Box::new(vad)));
     }
     if ch.sink {
         let sink = AppSink::new(settings::insert_options(cfg));
@@ -426,17 +489,23 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
         return;
     };
     let mut notice_seq = 0u64;
+    let mut last_check = Instant::now();
     loop {
-        let msg = match rx.recv_timeout(RECHECK_EVERY) {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => {
-                if recheck_problem(&state) {
-                    UiMsg::Refresh
-                } else {
-                    continue;
-                }
-            }
+        let received = match rx.recv_timeout(RECHECK_EVERY) {
+            Ok(m) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Periodic checks run every RECHECK_EVERY even while messages keep arriving.
+        let mut changed = false;
+        if last_check.elapsed() >= RECHECK_EVERY {
+            last_check = Instant::now();
+            changed = state.periodic_checks();
+        }
+        let msg = match received {
+            Some(m) => m,
+            None if changed => UiMsg::Refresh,
+            None => continue,
         };
         match msg {
             UiMsg::Pipeline(ev) => on_pipeline_event(app, &state, ev),
@@ -548,13 +617,23 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
                 }
             }
         }
+        PipelineEvent::ModelNotReady => {
+            // Nothing was recorded (and no start cue played: there was no Recording state).
+            let text = match lock(&state.status).model {
+                ModelStatus::Loading { .. } => "Model loading…",
+                _ => "No model — open Settings",
+            };
+            let _ = state.ui.send(UiMsg::Notice(text.into()));
+        }
         PipelineEvent::NoSpeech => {
             let _ = state.ui.send(UiMsg::Notice("No speech detected".into()));
         }
         PipelineEvent::TooShort => tracing::debug!("recording too short; ignored"),
         PipelineEvent::ModelLoaded { name, load_ms } => {
             let current = {
-                let g = lock(&state.model_gen);
+                let mut g = lock(&state.model_gen);
+                // The pipeline now runs this engine, whatever the status shows.
+                g.loaded = Some((name.clone(), load_ms));
                 g.handed == g.requested
             };
             if current {
@@ -586,18 +665,44 @@ mod tests {
     #[test]
     fn onboarding_rules() {
         use PermissionState::*;
-        assert!(!needs_onboarding(&perms(Granted, Granted, Granted), true));
-        assert!(!needs_onboarding(
-            &perms(Granted, NotApplicable, NotApplicable),
-            true
-        ));
-        assert!(needs_onboarding(&perms(Granted, Denied, Granted), false));
+        for done in [false, true] {
+            assert!(!needs_onboarding(
+                &perms(Granted, Granted, Granted),
+                true,
+                done
+            ));
+            assert!(!needs_onboarding(
+                &perms(Granted, NotApplicable, NotApplicable),
+                true,
+                done
+            ));
+            assert!(needs_onboarding(
+                &perms(Granted, Denied, Granted),
+                false,
+                done
+            ));
+            assert!(needs_onboarding(
+                &perms(NotDetermined, Granted, Granted),
+                false,
+                done
+            ));
+            // Required for a modifier trigger, before or after Done.
+            assert!(needs_onboarding(
+                &perms(Granted, Granted, Denied),
+                true,
+                done
+            ));
+        }
+        // Optional for a combo: shown until Done, then no longer opened automatically.
         assert!(needs_onboarding(
-            &perms(NotDetermined, Granted, Granted),
+            &perms(Granted, Granted, Denied),
+            false,
             false
         ));
-        // Input Monitoring matters only for a modifier trigger.
-        assert!(needs_onboarding(&perms(Granted, Granted, Denied), true));
-        assert!(!needs_onboarding(&perms(Granted, Granted, Denied), false));
+        assert!(!needs_onboarding(
+            &perms(Granted, Granted, Denied),
+            false,
+            true
+        ));
     }
 }

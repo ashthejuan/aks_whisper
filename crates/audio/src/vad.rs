@@ -183,6 +183,24 @@ mod tests {
         assert!(EnergyVad::default().trim(&hiss).is_none());
     }
 
+    /// A short chime alone (like a start sound cue picked up by the mic) is not speech when
+    /// the app raises `min_speech_ms` for sound cues; a real utterance still is.
+    #[test]
+    fn short_cue_alone_is_not_speech_with_longer_min() {
+        let vad = EnergyVad::new(VadConfig {
+            min_speech_ms: 250,
+            ..VadConfig::default()
+        });
+        let mut cue = noise(ms(300), 0.001);
+        cue.extend(tone(ms(180), 0.3));
+        cue.extend(noise(ms(1000), 0.001));
+        assert!(vad.trim(&cue).is_none());
+        let mut speech = cue.clone();
+        speech.extend(tone(ms(600), 0.3));
+        speech.extend(noise(ms(300), 0.001));
+        assert!(vad.trim(&speech).is_some());
+    }
+
     #[test]
     fn burst_in_middle_is_trimmed_with_padding() {
         let mut pcm = noise(ms(1000), 0.001);

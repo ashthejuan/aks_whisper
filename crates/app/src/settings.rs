@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use aks_audio::MicConfig;
+use aks_audio::{MicConfig, VadConfig};
 use aks_core::{Config, PipelineOptions};
 use aks_platform::{InsertMethod as SinkMethod, InsertOptions};
 
@@ -29,6 +29,8 @@ pub struct Changes {
     pub options: bool,
     /// Re-register the hotkey.
     pub hotkey: bool,
+    /// Rebuild the VAD (its settings depend on sound cues).
+    pub vad: bool,
 }
 
 /// Compare two configs and report what must be re-applied.
@@ -44,6 +46,7 @@ pub fn diff(old: &Config, new: &Config) -> Changes {
             || old.pipeline != new.pipeline
             || old.insertion.trailing_space != new.insertion.trailing_space,
         hotkey: old.hotkey != new.hotkey,
+        vad: old.ui.sound_cues != new.ui.sound_cues,
     }
 }
 
@@ -154,6 +157,25 @@ pub fn insert_options(cfg: &Config) -> InsertOptions {
     }
 }
 
+/// Shortest speech run the VAD accepts while sound cues are on. The start cue is played as
+/// recording begins, so the microphone (and the pre-roll) can pick it up. Cues are played
+/// quietly, and a burst shorter than this is not treated as speech, so a cue alone yields
+/// "no speech" instead of a transcript. Real utterances run well past this.
+const MIN_SPEECH_MS_WITH_CUES: u32 = 250;
+
+/// VAD settings from the config.
+pub fn vad_config(cfg: &Config) -> VadConfig {
+    let base = VadConfig::default();
+    if cfg.ui.sound_cues {
+        VadConfig {
+            min_speech_ms: base.min_speech_ms.max(MIN_SPEECH_MS_WITH_CUES),
+            ..base
+        }
+    } else {
+        base
+    }
+}
+
 /// Microphone options from the config.
 pub fn mic_config(cfg: &Config) -> MicConfig {
     MicConfig {
@@ -257,8 +279,14 @@ mod tests {
                 ..Changes::default()
             },
         );
+        check(
+            &|c| c.ui.sound_cues = true,
+            Changes {
+                vad: true,
+                ..Changes::default()
+            },
+        );
         // UI-only settings need no runtime changes.
-        check(&|c| c.ui.sound_cues = true, Changes::default());
         check(&|c| c.ui.onboarding_done = true, Changes::default());
     }
 
@@ -322,6 +350,15 @@ mod tests {
             Some(Path::new("/mine.bin"))
         );
         assert!(effective(&Config::default(), None).stt.model_path.is_none());
+    }
+
+    #[test]
+    fn cues_lengthen_min_speech() {
+        let mut c = Config::default();
+        let off = vad_config(&c).min_speech_ms;
+        c.ui.sound_cues = true;
+        assert!(vad_config(&c).min_speech_ms >= MIN_SPEECH_MS_WITH_CUES);
+        assert!(off < MIN_SPEECH_MS_WITH_CUES);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use aks_core::Command;
 use aks_stt::{WhisperConfig, WhisperCppEngine};
 use tauri::{AppHandle, Manager};
 
-use crate::app::{AppState, lock};
+use crate::app::{AppState, UiMsg, lock};
 use crate::status::ModelStatus;
 
 /// File name of the default model (Whisper large-v3-turbo, q5_0).
@@ -50,6 +50,7 @@ pub fn load_in_background(app: &AppHandle, path: Option<PathBuf>, use_gpu: bool)
         let mut g = lock(&state.model_gen);
         g.requested += 1;
         g.handed = g.requested;
+        g.loaded = None;
         state.pipeline.send(Command::UnloadModel);
         drop(g);
         state.set_model(ModelStatus::Missing);
@@ -107,17 +108,50 @@ fn load_and_hand_over(app: &AppHandle, path: &Path, use_gpu: bool, generation: u
         }
         Err(e) => {
             tracing::error!("model load failed: {e:#}");
+            // Nothing is in flight any more.
+            current.handed = generation;
+            let previous = current.loaded.clone();
             drop(current);
-            state.set_model(ModelStatus::Failed {
-                message: format!("{e:#}"),
-            });
+            match previous {
+                // The pipeline keeps the old engine: say so instead of showing an error.
+                Some((name, load_ms)) => {
+                    let file = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    state.set_model(ModelStatus::Ready {
+                        name: name.clone(),
+                        load_ms,
+                    });
+                    let _ = state
+                        .ui
+                        .send(UiMsg::Notice(failed_notice(&file, &e, &name)));
+                }
+                None => state.set_model(ModelStatus::Failed {
+                    message: format!("{e:#}"),
+                }),
+            }
         }
     }
+}
+
+/// Notice shown when a new model fails to load but the previous one keeps working.
+fn failed_notice(file: &str, err: &anyhow::Error, still_using: &str) -> String {
+    format!("Couldn't load {file}: {err:#}; still using {still_using}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_load_notice_names_both_models() {
+        let e = anyhow::anyhow!("bad magic");
+        assert_eq!(
+            failed_notice("new.bin", &e, "whisper.cpp:old.bin"),
+            "Couldn't load new.bin: bad magic; still using whisper.cpp:old.bin"
+        );
+    }
 
     #[test]
     fn candidates_start_with_cwd() {

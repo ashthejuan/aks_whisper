@@ -9,7 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::app::{self, AppState, lock};
+use crate::app::{self, AppState, UiMsg, lock};
 use crate::status::StatusView;
 use crate::window;
 use crate::{hotkeys, settings};
@@ -123,14 +123,11 @@ pub async fn list_devices() -> CmdResult<Devices> {
 
 #[tauri::command]
 pub async fn permission_status(state: State<'_, AppState>) -> CmdResult<Permissions> {
-    let p = permissions::status();
-    // Input Monitoring may have just been granted: start the hook without a restart.
-    if matches!(
-        p.input_monitoring,
-        PermissionState::Granted | PermissionState::NotApplicable
-    ) {
-        state.retry_hook();
+    // Picks up a just-granted Input Monitoring (hook) or Microphone (mic rebuild).
+    if state.periodic_checks() {
+        let _ = state.ui.send(UiMsg::Refresh);
     }
+    let p = permissions::status();
     Ok(Permissions {
         os: os_name(),
         microphone: p.microphone,
