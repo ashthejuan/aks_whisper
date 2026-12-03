@@ -174,7 +174,7 @@ pub fn prepare_entry(
         e.remote_model = rm;
         e.timeout_secs = timeout_secs.filter(|&t| t > 0);
     } else {
-        e.downloaded = dir.is_some_and(|d| resolve_inside(Path::new(&desc.source), d).is_some());
+        e.downloaded = in_models_dir(&desc.source, dir);
     }
     Ok(e)
 }
@@ -221,8 +221,27 @@ pub fn rollback_selection(m: &mut ModelsConfig, failed_id: &str, running_id: &st
 }
 
 /// Entries migrated from older configs lack detection details; re-detect those (files only).
+/// A failed attempt stores a "Not recognised" info (see [`failed_info`]), so it is not
+/// retried on every launch.
 pub fn needs_redetect(e: &ModelEntry) -> bool {
-    e.backend != ModelBackend::OpenAi && (e.info.is_none() || e.size_bytes.is_none())
+    e.backend != ModelBackend::OpenAi && e.info.is_none()
+}
+
+/// The `info` stored when re-detection fails: a short reason.
+pub fn failed_info(reason: &str) -> String {
+    let short: String = reason
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
+    format!("Not recognised: {short}")
+}
+
+/// Whether `source` is a file or folder inside the app's models dir (as a download would be).
+fn in_models_dir(source: &str, dir: Option<&Path>) -> bool {
+    dir.is_some_and(|d| resolve_inside(Path::new(source), d).is_some())
 }
 
 /// Copy display details from a fresh detection; never the id, backend, source or flags
@@ -378,6 +397,12 @@ pub fn add(app: &AppHandle, req: AddRequest) -> Result<EntryView, String> {
         secrets::KeyAction::Set(key) if entry.backend == ModelBackend::OpenAi => Some(key),
         _ => None,
     };
+    // The key being replaced (an existing entry only), to put back if saving fails.
+    let old_key = if new_key.is_some() && !is_new {
+        secrets::get_api_key(&entry.id).unwrap_or(None)
+    } else {
+        None
+    };
     if let Some(key) = &new_key {
         secrets::set_api_key(&entry.id, key)?;
         entry.has_api_key = true;
@@ -393,8 +418,12 @@ pub fn add(app: &AppHandle, req: AddRequest) -> Result<EntryView, String> {
     let id = match registered {
         Ok(id) => id,
         Err(e) => {
-            if new_key.is_some() && is_new {
-                let _ = secrets::delete_api_key(&key_id);
+            if new_key.is_some() {
+                let _ = match (&old_key, is_new) {
+                    (Some(old), false) => secrets::set_api_key(&key_id, old),
+                    (None, false) => Ok(()),
+                    (_, true) => secrets::delete_api_key(&key_id),
+                };
             }
             return Err(e);
         }
@@ -552,25 +581,26 @@ pub fn redetect_in_background(app: &AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("aks-redetect".into())
         .spawn(move || {
-            let found: Vec<(ModelRole, String, ModelDescriptor)> = todo
+            let dir = models_dir();
+            let found: Vec<(ModelRole, String, Result<ModelDescriptor, String>, bool)> = todo
                 .into_iter()
-                .filter_map(
-                    |(role, id, source)| match aks_stt::detect(&source, Some(role)) {
-                        Ok(d) => Some((role, id, d)),
-                        Err(e) => {
-                            tracing::info!(%id, "cannot re-detect model: {e}");
-                            None
-                        }
-                    },
-                )
+                .map(|(role, id, source)| {
+                    let inside = in_models_dir(&source, dir.as_deref());
+                    let d = aks_stt::detect(&source, Some(role)).map_err(|e| {
+                        tracing::info!(%id, "cannot re-detect model: {e}");
+                        e.to_string()
+                    });
+                    (role, id, d, inside)
+                })
                 .collect();
-            if found.is_empty() {
-                return;
-            }
             let result = update_registry(&app, Force::No, |m| {
-                for (role, id, d) in &found {
+                for (role, id, d, inside) in &found {
                     if let Some(e) = entries_mut(m, *role).iter_mut().find(|e| &e.id == id) {
-                        apply_detection(e, d);
+                        match d {
+                            Ok(d) => apply_detection(e, d),
+                            Err(reason) => e.info = Some(failed_info(reason)),
+                        }
+                        e.downloaded |= *inside;
                     }
                 }
                 Ok(())
@@ -799,6 +829,13 @@ mod tests {
     fn redetection_updates_details_only() {
         let mut e = entry("/a.bin");
         assert!(needs_redetect(&e));
+        e.size_bytes = Some(1);
+        assert!(needs_redetect(&e), "keys off info only");
+        e.size_bytes = None;
+        let mut failed = e.clone();
+        failed.info = Some(failed_info("not a model\nsecond line"));
+        assert!(!needs_redetect(&failed));
+        assert_eq!(failed.info.as_deref(), Some("Not recognised: not a model"));
         let before = e.clone();
         let mut d = desc(ModelBackend::LlamaServer, ModelRole::Llm, "/elsewhere");
         apply_detection(&mut e, &d);

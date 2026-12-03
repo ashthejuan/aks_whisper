@@ -8,11 +8,14 @@ use anyhow::{Result, anyhow, bail};
 
 use crate::openai::{
     ListFailure, OpenAiConfig, OpenAiSttEngine, host_port, list_models_classified,
+    probe_transcriptions,
 };
 use crate::whisper::{WhisperConfig, WhisperCppEngine};
 
 /// Longest time the load-time model-list probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time the load-time transcription probe may take.
+const TRANSCRIBE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default OpenAI request timeout when the entry sets none.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -38,7 +41,9 @@ pub enum SttSpec {
 /// For OpenAi the endpoint is probed with `GET /models`. Unreachable, timed-out or
 /// key-rejected (401/403) endpoints fail the load. A 404, an unparseable list, or a
 /// configured model missing from the list only logs a warning and loads anyway, since many
-/// compatible servers do not implement `/models` faithfully.
+/// compatible servers do not implement `/models` faithfully. Then a silent clip is posted to
+/// `/audio/transcriptions`: 404/405/501 (no speech route), connection errors and 401/403 fail
+/// the load; any other answer passes.
 pub fn load_engine(spec: SttSpec) -> Result<Box<dyn SttEngine>> {
     match spec {
         SttSpec::Whisper { path, use_gpu } => Ok(Box::new(WhisperCppEngine::load(
@@ -64,6 +69,13 @@ pub fn load_engine(spec: SttSpec) -> Result<Box<dyn SttEngine>> {
                 }
                 Err(ListFailure::Hard(e)) => return Err(e),
             }
+            // A server that lists models may still lack the speech route (Ollama, LM Studio).
+            probe_transcriptions(
+                &config.base_url,
+                &config.model,
+                config.api_key.as_deref(),
+                config.timeout.min(TRANSCRIBE_PROBE_TIMEOUT),
+            )?;
             Ok(Box::new(OpenAiSttEngine::new(config)?))
         }
     }
@@ -179,8 +191,14 @@ mod tests {
         let (url, _) = serve(|_| Reply::json(200, r#"{"data":[{"id":"a"},{"id":"b"}]}"#));
         let e = load_engine(SttSpec::OpenAi(cfg(&url, "zzz"))).expect("loads anyway");
         assert!(e.name().starts_with("openai:zzz@127.0.0.1:"));
-        // 404 and invalid body: load.
-        let (url, _) = serve(|_| Reply::json(404, "nope"));
+        // Models 404 (transcriptions fine) and invalid body: load.
+        let (url, _) = serve(|r| {
+            if r.head.starts_with("GET") {
+                Reply::json(404, "nope")
+            } else {
+                Reply::json(200, r#"{"text":""}"#)
+            }
+        });
         assert!(load_engine(SttSpec::OpenAi(cfg(&url, "a"))).is_ok());
         let (url, _) = serve(|_| Reply::json(200, "<html>"));
         assert!(load_engine(SttSpec::OpenAi(cfg(&url, "a"))).is_ok());
@@ -202,5 +220,46 @@ mod tests {
         .err()
         .expect("fails");
         assert!(err.to_string().contains("is the server running?"));
+    }
+
+    #[test]
+    fn load_openai_transcription_probe() {
+        let cfg = |url: &str| OpenAiConfig {
+            base_url: url.to_string(),
+            model: "a".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let models = r#"{"data":[{"id":"a"}]}"#;
+        let with_transcribe = move |status: u16| {
+            serve(move |r| {
+                if r.head.starts_with("GET") {
+                    Reply::json(200, models)
+                } else {
+                    Reply::json(status, "{}")
+                }
+            })
+        };
+        for status in [404, 405, 501] {
+            let (url, _) = with_transcribe(status);
+            let err = load_engine(SttSpec::OpenAi(cfg(&url)))
+                .err()
+                .expect("fails");
+            assert!(
+                err.to_string().contains("can't transcribe speech"),
+                "{status}: {err}"
+            );
+        }
+        let (url, _) = with_transcribe(401);
+        let err = load_engine(SttSpec::OpenAi(cfg(&url)))
+            .err()
+            .expect("fails");
+        assert!(err.to_string().contains("rejected the API key"));
+        for status in [200, 400, 422, 500] {
+            let (url, seen) = with_transcribe(status);
+            assert!(load_engine(SttSpec::OpenAi(cfg(&url))).is_ok(), "{status}");
+            let req = seen.lock().expect("lock")[1].clone();
+            assert!(req.head.starts_with("POST /v1/audio/transcriptions"));
+        }
     }
 }

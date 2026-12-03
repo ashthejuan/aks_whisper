@@ -62,6 +62,8 @@ pub struct DefaultView {
     pub file_name: &'static str,
     /// The file is present in the models dir.
     pub installed: bool,
+    /// The installed file is registered in the role's registry.
+    pub registered: bool,
     /// The current or last job for this id since the app started.
     pub job: Option<DownloadEvent>,
 }
@@ -145,6 +147,7 @@ impl Downloads {
 pub fn default_views(app: &AppHandle) -> Vec<DefaultView> {
     let dir = models_dir();
     let state = app.try_state::<AppState>();
+    let cfg = state.as_ref().map(|s| lock(&s.config).clone());
     DEFAULTS
         .iter()
         .map(|m| DefaultView {
@@ -154,9 +157,27 @@ pub fn default_views(app: &AppHandle) -> Vec<DefaultView> {
             size: m.size,
             file_name: m.file_name,
             installed: dir.as_ref().is_some_and(|d| d.join(m.file_name).is_file()),
+            registered: dir.as_ref().zip(cfg.as_ref()).is_some_and(|(d, c)| {
+                let path = d.join(m.file_name);
+                path.is_file()
+                    && c.models
+                        .entries(m.role)
+                        .iter()
+                        .any(|e| same_file(&e.source, &path))
+            }),
             job: state.as_ref().and_then(|s| s.downloads.snapshot(m.id)),
         })
         .collect()
+}
+
+/// Whether registry `source` points at `path` (compared resolved when possible).
+fn same_file(source: &str, path: &Path) -> bool {
+    let a = Path::new(source);
+    a == path
+        || a.canonicalize()
+            .ok()
+            .zip(path.canonicalize().ok())
+            .is_some_and(|(x, y)| x == y)
 }
 
 fn emit(app: &AppHandle, ev: &DownloadEvent) {
@@ -283,6 +304,11 @@ fn register_download(app: &AppHandle, model: &DefaultModel, path: &Path) -> Resu
         Ok(models::register(m, role, entry, activate))
     })?;
     tracing::info!(%id, ?role, "downloaded model registered");
+    // Re-downloading a model that is already registered and active but failed to load (e.g.
+    // its file was missing) must retry the load; the registry itself did not change.
+    if role == ModelRole::Stt {
+        models::update_registry(app, models::Force::IfNotRunning(&id), |_| Ok(()))?;
+    }
     Ok(())
 }
 

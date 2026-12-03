@@ -322,6 +322,56 @@ pub(crate) fn list_models_classified(
     Ok(ids)
 }
 
+/// Check that `{base}/audio/transcriptions` exists by sending a 0.2 s silent clip.
+///
+/// 404, 405 and 501 mean the server cannot transcribe speech; unreachable, timed-out and
+/// key-rejected (401/403) endpoints also fail. Any other answer (200, 400, 422, 5xx, empty
+/// text) counts as present. Blocking.
+pub(crate) fn probe_transcriptions(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let base = normalize_base_url(base_url)?;
+    let host = host_port(&base);
+    let url = format!("{base}/audio/transcriptions");
+    let wav = encode_wav(&vec![0.0f32; aks_core::SAMPLE_RATE as usize / 5])?;
+    let part = multipart::Part::bytes(wav)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .context("audio part")?;
+    let form = multipart::Form::new()
+        .part("file", part)
+        .text("model", model.to_string())
+        .text("response_format", "json");
+    let mut req = build_client(timeout, &base)?.post(&url).multipart(form);
+    if let Some(k) = bearer(api_key) {
+        req = req.bearer_auth(k);
+    }
+    let resp = req.send().map_err(|e| {
+        if e.is_connect() {
+            anyhow!("Couldn't reach {host} \u{2014} is the server running?")
+        } else if e.is_timeout() {
+            anyhow!("{host} did not answer in time")
+        } else {
+            anyhow!("Request to {host} failed: {}", e.without_url())
+        }
+    })?;
+    match resp.status() {
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+            bail!(
+                "{host} has no /v1/audio/transcriptions \u{2014} it can't transcribe speech. \
+                 Ollama and LM Studio serve language models; use them as the Rewrite model."
+            )
+        }
+        s @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            bail!("The server rejected the API key ({s})")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Endpoint suffixes users commonly paste; stripped before the version rule.
 const ENDPOINT_SUFFIXES: [&str; 4] = [
     "/chat/completions",
@@ -359,6 +409,8 @@ pub fn normalize_base_url(input: &str) -> Result<String> {
         bail!("endpoint must not contain credentials; put the key in the API key field");
     }
     validate_authority(authority)?;
+    let authority = authority.to_ascii_lowercase();
+    let authority = authority.as_str();
     let mut path = path.trim_end_matches('/');
     for suffix in ENDPOINT_SUFFIXES {
         if let Some(p) = path.strip_suffix(suffix) {
@@ -502,6 +554,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("API key"), "{e}");
+    }
+
+    #[test]
+    fn host_lowercased_path_kept() {
+        assert_eq!(
+            n("http://LocalHost:8080/API"),
+            "http://localhost:8080/API/v1"
+        );
+        assert_eq!(n("https://Api.OpenAI.com/v1"), "https://api.openai.com/v1");
+        assert_eq!(n("http://[::1]:80"), "http://[::1]:80/v1");
     }
 
     #[test]

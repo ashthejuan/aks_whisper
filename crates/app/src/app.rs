@@ -179,9 +179,11 @@ impl AppState {
         lock(&self.status).view()
     }
 
-    /// Whether a speech model is configured (an active entry or the dev default).
+    /// Whether a usable speech model is configured: an active entry (or the dev default)
+    /// whose file still exists (endpoints always count).
     pub fn has_speech_model(&self) -> bool {
-        settings::effective_stt(&lock(&self.config), self.dev_model.as_deref()).is_some()
+        settings::effective_stt(&lock(&self.config), self.dev_model.as_deref())
+            .is_some_and(|e| crate::models::entry_exists(&e))
     }
 
     /// Whether the configured trigger is a single modifier (which needs the key hook).

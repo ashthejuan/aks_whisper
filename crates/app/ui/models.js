@@ -351,6 +351,23 @@
       }
     });
 
+    // Warn (never block) when a key would travel over plain http to a non-local host.
+    function isPlainHttpRemote(url) {
+      const m = /^http:\/\/([^/?#]*)/i.exec(url.trim());
+      if (!m) return false;
+      let host = m[1].replace(/^[^@]*@/, "").toLowerCase();
+      host = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0];
+      return !(host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host));
+    }
+
+    function updateKeyWarning() {
+      const warn = ref.key.value.trim() && isPlainHttpRemote(ref.url.value);
+      msg("key-warn", warn ? "This key will be sent unencrypted over http." : "", warn ? "warn" : "");
+    }
+
+    ref.key.addEventListener("input", updateKeyWarning);
+    ref.url.addEventListener("input", updateKeyWarning);
+
     ref.url.addEventListener("input", () => {
       state.testSeq += 1; // drop any in-flight test result
       ref.test.disabled = false;
@@ -370,7 +387,10 @@
 
     // Closing the form forgets the typed key.
     ref.server.addEventListener("toggle", () => {
-      if (!ref.server.open) ref.key.value = "";
+      if (!ref.server.open) {
+        ref.key.value = "";
+        updateKeyWarning();
+      }
     });
 
     ref["srv-add"].addEventListener("click", async () => {
@@ -407,6 +427,7 @@
           activate: ref["srv-use"].checked,
         });
         ref.key.value = ""; // never keep the key around once it is stored
+        updateKeyWarning();
         msg("srv-msg", `Added ${added && added.name ? added.name : "server"}.`, "ok");
       } catch (err) {
         msg("srv-msg", String(err), "error");
@@ -448,10 +469,44 @@
     function renderDownloads() {
       ref.downloads.textContent = "";
       state.cards = {};
-      const todo = state.defaults.filter((d) => d.role === role && !d.installed);
+      const todo = state.defaults.filter((d) => d.role === role && (!d.installed || !d.registered));
       if (!todo.length) return;
       ref.downloads.append(el("h4", { className: "sub-title", text: "Available to download" }));
       for (const d of todo) {
+        if (d.installed) {
+          // The file is on disk but not in the list (e.g. removed without deleting): re-add it.
+          const sep = state.modelsDir && state.modelsDir.includes("\\") ? "\\" : "/";
+          const add = el("button", { text: "Add", attrs: { type: "button", "aria-label": `Add ${d.name}` } });
+          const amsg = el("p", { className: "msg", attrs: { role: "status", "aria-live": "polite" } });
+          add.addEventListener("click", async () => {
+            if (!state.modelsDir) {
+              window.aks.setMsg(amsg, "The models folder is unknown.", "error");
+              return;
+            }
+            amsg.textContent = "";
+            add.disabled = true;
+            try {
+              await invoke("add_model", { input: `${state.modelsDir}${sep}${d.file_name}`, role, activate: false });
+            } catch (err) {
+              window.aks.setMsg(amsg, String(err), "error");
+            } finally {
+              add.disabled = false;
+            }
+          });
+          ref.downloads.append(
+            el("div", { className: "dl-card" }, [
+              el("div", { className: "dl-head" }, [
+                el("div", {}, [
+                  el("div", { className: "model-name", text: d.name }),
+                  el("div", { className: "model-meta", text: `${formatBytes(d.size)} · already downloaded` }),
+                ]),
+                el("div", { className: "row" }, [add]),
+              ]),
+              amsg,
+            ]),
+          );
+          continue;
+        }
         const start = el("button", { text: "Download", attrs: { type: "button", "aria-label": `Download ${d.name}` } });
         const cancel = el("button", { className: "quiet", text: "Cancel", attrs: { type: "button", "aria-label": `Cancel downloading ${d.name}` } });
         cancel.hidden = true;
@@ -507,7 +562,8 @@
       else msg("status", "No speech model is active. Dictation needs one.", "warn");
     }
 
-    function render(entries, defaults) {
+    function render(entries, defaults, modelsDir) {
+      state.modelsDir = modelsDir || null;
       state.entries = entries;
       state.defaults = defaults;
       if (state.confirmId && !entries.some((e) => e.id === state.confirmId)) state.confirmId = null;
@@ -537,8 +593,8 @@
       const [view, defaults] = await Promise.all([invoke("list_models"), invoke("default_models")]);
       if (seq !== refreshSeq) return;
       for (const d of defaults) if (d.job && !jobs[d.id]) jobs[d.id] = d.job;
-      panels.stt.render(view.stt || [], defaults || []);
-      panels.llm.render(view.llm || [], defaults || []);
+      panels.stt.render(view.stt || [], defaults || [], view.models_dir);
+      panels.llm.render(view.llm || [], defaults || [], view.models_dir);
     } catch (err) {
       if (seq !== refreshSeq) return;
       for (const p of Object.values(panels)) p.listError(`Could not load models: ${err}`);
