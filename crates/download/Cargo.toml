@@ -1,0 +1,17 @@
+[package]
+name = "aks-download"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aks_download"
+
+[dependencies]
+tracing.workspace = true
+aks-core = { path = "../core" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
