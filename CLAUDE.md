@@ -6,10 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 aks_whisper is a fully local Wispr Flow alternative: hold a hotkey, speak, and get cleaned-up text pasted into whatever text field has focus. It runs on macOS and Windows and is built in Rust with Tauri v2.
 
-**Phase 0 (spike) is implemented**: a Cargo workspace with `core`, `audio`, `stt`, and `cli` crates. Before writing code, read:
+**Phases 0 (spike) and 1 (core loop) are implemented**: a Cargo workspace with `core` (config, pipeline state machine, cleanup), `audio` (pre-roll mic, energy VAD), `stt`, `platform` (key hooks, paste, permissions), `app` (Tauri tray app) and `cli` crates. Before writing code, read:
 - `context/project-idea.md`: product scope, principles, default models.
 - `context/phases/README.md`: architecture, crate layout, per-OS stack, risks.
-- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`.
+- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`. Phase 1 is built; its notes and the remaining hand-testing are in `context/phases/phase-1-core-loop.md`.
 
 When you implement a phase or a major feature, update the matching `context/phases` file with what was built, how, and which files changed. `context/phases/` is gitignored.
 
@@ -21,14 +21,16 @@ When you implement a phase or a major feature, update the matching `context/phas
 - Build prerequisite: `cmake` (whisper-rs-sys compiles whisper.cpp).
 - Models live in `models/` (gitignored): `ggml-large-v3-turbo-q5_0.bin` plus `ggml-large-v3-turbo-encoder.mlmodelc/` for Core ML. The first Core ML load spends about 16 s compiling for the Neural Engine.
 - `cargo run -p cli -- eval` (planned): score STT and cleanup against the personal eval set (`context/phases/eval-ongoing.md`).
-- `cargo tauri dev` (from `crates/app`, planned): run the desktop app.
-- GPU features (on `cli`/`aks-stt`, none by default): `metal` (`coreml` implies `metal`) on macOS; `vulkan` on Windows, which needs the Vulkan SDK to build. CPU is the fallback.
+- `cargo run -p aks-app --features coreml` (or `metal`): run the desktop tray app (no Node build step; the UI is static files in `crates/app/ui`). `AKS_CONFIG=<file>` overrides the config path (default: OS app-data dir `config.toml`); `RUST_LOG` sets the log level.
+- `scripts/macos-dev-signing.sh create` once, then `scripts/macos-dev-signing.sh run --features metal`: sign dev builds with a stable self-signed identity so macOS permissions survive rebuilds.
+- `python3 crates/app/scripts/gen_icons.py`: regenerate app and tray icons.
+- GPU features (on `cli`/`aks-app`/`aks-stt`, none by default): `metal` (`coreml` implies `metal`) on macOS; `vulkan` on Windows, which needs the Vulkan SDK to build. CPU is the fallback.
 
 ## Architecture (big picture)
 
 Pipeline: hotkey down → mic capture with ~300 ms pre-roll → hotkey up → VAD trim → STT → deterministic cleanup → LLM rewrite (optional) → paste into the focused field. **When the LLM times out, errors, or produces output that fails the guardrails, the app pastes the raw transcript instead. LLM failure must never block insertion.**
 
-Planned crates: `core` (state machine, traits, config), `audio`, `stt`, `llm`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`.
+Crates: `core` (state machine, traits, config), `audio`, `stt`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`. Planned: `llm`.
 
 Key design decisions. Don't undo them without updating `context`:
 - **Pluggable models.** The `SttEngine` and `LlmEngine` traits sit behind auto-detection of the file, folder, or URL the user supplies:
