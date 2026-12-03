@@ -24,6 +24,7 @@ aks-core = { path = "../core" }
 aks-audio = { path = "../audio" }
 aks-stt = { path = "../stt" }
 aks-platform = { path = "../platform" }
+aks-download = { path = "../download" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -36,11 +37,20 @@ tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSSound"] }
 
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+# No native store wired up on other OSes: keyring falls back to its in-memory mock.
+keyring = "3"
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62.2", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -12,7 +12,6 @@
   let saving = false; // Save stays disabled until the in-flight save returns
 
   const els = {
-    modelPath: $("model-path"),
     language: $("language"),
     useGpu: $("use-gpu"),
     hotkey: $("hotkey"),
@@ -39,7 +38,6 @@
   }
 
   function fill(cfg) {
-    els.modelPath.value = cfg.stt.model_path || "";
     els.language.value = cfg.stt.language || "";
     els.useGpu.checked = !!cfg.stt.use_gpu;
     els.hotkey.value = cfg.hotkey.trigger || "";
@@ -55,8 +53,6 @@
 
   function collect() {
     const cfg = structuredClone(saved);
-    const path = els.modelPath.value.trim();
-    cfg.stt.model_path = path === "" ? null : path;
     // Empty means English, matching the placeholder (Rust normalises the same way).
     cfg.stt.language = els.language.value.trim().toLowerCase() || "en";
     cfg.stt.use_gpu = els.useGpu.checked;
@@ -173,12 +169,7 @@
     $("status-meta").textContent = view.last
       ? `Last: ${formatMs(view.last.audio_ms)} of speech, ready in ${formatMs(view.last.total_ms)}`
       : "";
-    const m = view.model;
-    const st = $("model-status");
-    if (m.state === "ready") setMsg(st, `Loaded ${m.name} in ${formatMs(m.load_ms)}.`, "ok");
-    else if (m.state === "loading") setMsg(st, "Loading the model…", "");
-    else if (m.state === "failed") setMsg(st, m.message, "error");
-    else setMsg(st, "No model selected. Choose a file to start dictating.", "warn");
+    window.aksModels.setStatus(view.model);
   }
 
   // ---------- shortcut recording ----------
@@ -323,19 +314,8 @@
     updateSave();
   }
 
-  async function browse() {
-    try {
-      const path = await invoke("pick_model_file");
-      if (path) {
-        els.modelPath.value = path;
-        onEdit();
-      }
-    } catch (err) {
-      setMsg($("model-status"), String(err), "error");
-    }
-  }
-
-  function onEdit() {
+  function onEdit(e) {
+    if (e && e.target && e.target.closest && e.target.closest("#models-chapter")) return;
     setMsg(els.saveMsg, "", "");
     updateSave();
   }
@@ -361,12 +341,12 @@
     document.querySelectorAll('input[name="mode"]').forEach((r) =>
       r.addEventListener("change", checkHotkey),
     );
-    $("browse").addEventListener("click", browse);
     $("record").addEventListener("click", () => (capture ? stopCapture() : startCapture()));
     $("open-permissions").addEventListener("click", () =>
       invoke("open_onboarding").catch(() => {}),
     );
     listen("status", renderStatus);
+    window.aksModels.init().catch(() => {});
     updateSave();
   }
 

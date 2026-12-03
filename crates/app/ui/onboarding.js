@@ -2,7 +2,7 @@
 "use strict";
 
 (function () {
-  const { invoke, $, setMsg } = window.aks;
+  const { invoke, $, setMsg, el, formatBytes, backendLabel, progressText, safeListen, onModelDrop } = window.aks;
   const POLL_MS = 1500;
 
   const CHIP = {
@@ -53,6 +53,191 @@
     }
     $("hook-dot").className = "dot " + dot;
     $("hook-text").textContent = text;
+    renderModelStep(!!p.has_speech_model);
+  }
+
+  // ---------- first-run speech model step ----------
+
+  let stepSeen = false; // once shown, stay visible (as "ready") instead of vanishing
+  let hasModel = false;
+  let defaults = [];
+  const jobs = {};
+  let sttDefault = null;
+  let llmDefault = null;
+
+  function renderModelStep(has) {
+    hasModel = has;
+    if (!has && !stepSeen) {
+      stepSeen = true;
+      loadModelData();
+    }
+    $("model-step").hidden = !stepSeen;
+    if (!stepSeen) return;
+    const chip = $("model-chip");
+    chip.textContent = has ? "Ready" : "Needed";
+    chip.className = "chip " + (has ? "is-ok" : "is-needed");
+    $("model-lead").textContent = has
+      ? "A speech model is active. You can add or change models any time in App settings."
+      : "Dictation needs a speech model to turn your voice into text. You can finish setup without one, but nothing will be typed until one is ready.";
+    $("model-existing").hidden = has;
+  }
+
+  let loadSeq = 0;
+
+  async function loadModelData() {
+    const seq = ++loadSeq;
+    try {
+      const fresh = await invoke("default_models");
+      if (seq !== loadSeq) return;
+      defaults = fresh;
+      for (const d of defaults) if (d.job && !jobs[d.id]) jobs[d.id] = d.job;
+      renderRec();
+    } catch (err) {
+      setMsg($("rec-msg"), String(err), "error");
+    }
+    loadScan();
+  }
+
+  function renderRec() {
+    if (!defaults.length) return; // not loaded yet: leave the card as it is
+    sttDefault = defaults.find((d) => d.role === "stt") || null;
+    llmDefault = defaults.find((d) => d.role === "llm") || null;
+    const running = defaults.filter((d) => jobs[d.id] && jobs[d.id].state === "running");
+    const sttPending = !!sttDefault && !sttDefault.installed;
+    $("rec-card").hidden = !(sttPending || running.length);
+    if (!sttPending && !running.length) return;
+    const stt = sttPending ? sttDefault : running[0];
+    $("rec-name").textContent = sttPending ? sttDefault.name : "Rewrite model still downloading…";
+    $("rec-meta").textContent = sttPending ? formatBytes(sttDefault.size) : running.map((d) => d.name).join(", ");
+    const showLlm = sttPending && !!llmDefault && !llmDefault.installed;
+    $("rec-llm-wrap").hidden = !showLlm;
+    if (showLlm) {
+      $("rec-llm-label").textContent = `Also download the rewrite model (${llmDefault.name}, ${formatBytes(llmDefault.size)})`;
+    }
+    const ev = jobs[stt.id];
+    $("rec-start").hidden = !sttPending || running.length > 0;
+    $("rec-start").textContent = ev && (ev.state === "failed" || ev.state === "cancelled") ? "Try again" : "Download recommended";
+    $("rec-cancel").hidden = !running.length;
+    const bar = $("rec-bar");
+    bar.hidden = !running.length;
+    const first = jobs[running.length ? running[0].id : stt.id];
+    if (running.length && first && first.total) bar.value = Math.min(100, Math.floor((first.downloaded / first.total) * 100));
+    else bar.removeAttribute("value");
+    $("rec-text").textContent = running.map((d) => `${d.name}: ${progressText(jobs[d.id])}`).join(" · ");
+    const failed = defaults.find((d) => jobs[d.id] && jobs[d.id].state === "failed");
+    const cancelled = sttPending && ev && ev.state === "cancelled";
+    if (running.length) setMsg($("rec-msg"), "", "");
+    else if (failed) setMsg($("rec-msg"), `${failed.name}: ${jobs[failed.id].message || "the download failed."}`, "error");
+    else if (cancelled) setMsg($("rec-msg"), "Cancelled. A partial file is kept and resumes next time.", "");
+  }
+
+  async function startRecommended() {
+    if (!sttDefault) return;
+    $("rec-start").disabled = true;
+    setMsg($("rec-msg"), "", "");
+    try {
+      await invoke("start_download", { id: sttDefault.id, activate: true });
+      if (llmDefault && !llmDefault.installed && $("rec-llm").checked) {
+        await invoke("start_download", { id: llmDefault.id, activate: false });
+      }
+    } catch (err) {
+      setMsg($("rec-msg"), String(err), "error");
+    } finally {
+      $("rec-start").disabled = false;
+    }
+  }
+
+  async function cancelRecommended() {
+    for (const d of [sttDefault, llmDefault]) {
+      if (!d) continue;
+      try {
+        await invoke("cancel_download", { id: d.id });
+      } catch (err) {
+        setMsg($("rec-msg"), String(err), "error");
+      }
+    }
+  }
+
+  async function loadScan() {
+    const list = $("scan-list");
+    try {
+      const found = await invoke("scan_models");
+      list.textContent = "";
+      found.sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name) : a.role === "stt" ? -1 : 1));
+      if (!found.length) {
+        list.append(el("li", { className: "model-empty", text: "No models found in the usual places." }));
+      }
+      for (const r of found) list.append(scanRow(r));
+      setMsg($("scan-msg"), "", "");
+    } catch (err) {
+      setMsg($("scan-msg"), String(err), "error");
+    }
+  }
+
+  function scanRow(r) {
+    const meta = [r.role === "stt" ? "Speech" : "Rewrite"];
+    if (r.size_bytes) meta.push(formatBytes(r.size_bytes));
+    if (r.language) meta.push(r.language);
+    const btn = el("button", {
+      text: r.registered ? "Added" : "Add",
+      attrs: { type: "button", "aria-label": `${r.registered ? "Added" : "Add"} ${r.name}` },
+    });
+    btn.disabled = r.registered;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      setMsg($("scan-msg"), "", "");
+      try {
+        await invoke("add_model", { input: r.source, role: r.role, activate: r.role === "stt" });
+        setMsg($("scan-msg"), `Added ${r.name}.`, "ok");
+      } catch (err) {
+        btn.disabled = false;
+        setMsg($("scan-msg"), String(err), "error");
+      }
+      loadScan();
+      refresh();
+    });
+    return el("li", { className: "scan-row" }, [
+      el("div", { className: "model-main" }, [
+        el("div", { className: "model-line" }, [
+          el("span", { className: "model-name", text: r.name }),
+          el("span", { className: "badge", text: backendLabel(r.backend) }),
+        ]),
+        el("div", { className: "model-meta", text: meta.join(" · ") }),
+        el("div", { className: "model-meta", text: r.source }),
+      ]),
+      btn,
+    ]);
+  }
+
+  let adding = false;
+
+  async function addOwn(path) {
+    if (adding) return;
+    adding = true;
+    $("pick-file").disabled = $("pick-dir").disabled = true;
+    const msg = $("drop-msg");
+    setMsg(msg, "Checking…", "");
+    try {
+      const d = await invoke("inspect_model", { input: path, role: "stt" });
+      await invoke("add_model", { input: path, role: "stt", activate: true });
+      setMsg(msg, `Added ${d.name} (${backendLabel(d.backend)}).`, "ok");
+    } catch (err) {
+      setMsg(msg, String(err), "error");
+    } finally {
+      adding = false;
+      $("pick-file").disabled = $("pick-dir").disabled = false;
+    }
+    refresh();
+    loadScan();
+  }
+
+  async function pick(directory) {
+    try {
+      const path = await invoke("pick_model_path", { directory });
+      if (path) await addOwn(path);
+    } catch (err) {
+      setMsg($("drop-msg"), String(err), "error");
+    }
   }
 
   async function refresh() {
@@ -87,6 +272,26 @@
       }
     });
     $("settings").addEventListener("click", () => invoke("open_settings").catch(() => {}));
+    $("rec-start").addEventListener("click", startRecommended);
+    $("rec-cancel").addEventListener("click", cancelRecommended);
+    $("pick-file").addEventListener("click", () => pick(false));
+    $("pick-dir").addEventListener("click", () => pick(true));
+    safeListen("models-changed", () => {
+      refresh();
+      if (stepSeen) loadModelData();
+    });
+    safeListen("download", (ev) => {
+      if (!ev || !ev.id) return;
+      jobs[ev.id] = ev;
+      renderRec();
+    });
+    onModelDrop(
+      (state) => $("model-drop").classList.toggle("is-dragover", state === "enter" && !hasModel),
+      (paths) => {
+        $("model-drop").classList.remove("is-dragover");
+        if (paths.length && stepSeen && !hasModel) addOwn(paths[0]);
+      },
+    );
     refresh();
     setInterval(refresh, POLL_MS);
   }

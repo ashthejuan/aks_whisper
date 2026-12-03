@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use aks_audio::{Recorder, convert, wav};
-use aks_core::{SAMPLE_RATE, SttEngine, SttOpts};
+use aks_core::{ModelDescriptor, ModelRole, SAMPLE_RATE, SttEngine, SttOpts};
 use aks_stt::{AudioCtx, WhisperConfig, WhisperCppEngine};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -21,6 +21,66 @@ struct Cli {
 enum Command {
     /// Record from the mic (or read a WAV) and transcribe, printing timings.
     Transcribe(TranscribeArgs),
+    /// Identify a model file, folder or URL (no loading, no network) and print what it is.
+    Detect(DetectArgs),
+    /// List the models offered by an OpenAI-compatible endpoint.
+    Models(ModelsArgs),
+}
+
+#[derive(clap::Args)]
+struct ModelsArgs {
+    /// Endpoint base URL (e.g. http://localhost:8080).
+    url: String,
+    /// Name of an environment variable holding the API key.
+    #[arg(long)]
+    api_key_env: Option<String>,
+}
+
+/// Read an API key from the named env var (never from argv).
+fn read_key(var: Option<&str>) -> Result<Option<String>> {
+    match var {
+        None => Ok(None),
+        Some(v) => match std::env::var(v) {
+            Ok(k) if !k.trim().is_empty() => Ok(Some(k)),
+            _ => bail!("environment variable {v} is not set or empty"),
+        },
+    }
+}
+
+fn run_models(args: ModelsArgs) -> Result<()> {
+    let key = read_key(args.api_key_env.as_deref())?;
+    for id in aks_stt::list_models(&args.url, key.as_deref(), Duration::from_secs(10))? {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+#[derive(clap::Args)]
+struct DetectArgs {
+    /// A model file, folder or http(s) URL. Omit when using `--scan`.
+    #[arg(required_unless_present = "scan", conflicts_with = "scan")]
+    input: Option<String>,
+    /// Restrict to a role; a model of the other role is an error (with `--scan`, it is filtered out).
+    #[arg(long, value_enum)]
+    role: Option<RoleArg>,
+    /// Instead, scan this folder (3 levels deep) and list every model found.
+    #[arg(long)]
+    scan: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RoleArg {
+    Stt,
+    Llm,
+}
+
+impl From<RoleArg> for ModelRole {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Stt => ModelRole::Stt,
+            RoleArg::Llm => ModelRole::Llm,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -32,6 +92,19 @@ struct TranscribeArgs {
         default_value = "models/ggml-large-v3-turbo-q5_0.bin"
     )]
     model: PathBuf,
+    /// Use an OpenAI-compatible endpoint instead of `--model` (requires `--remote-model`).
+    #[arg(
+        long,
+        requires = "remote_model",
+        conflicts_with_all = ["model", "cpu", "audio_ctx", "threads", "no_flash_attn", "profile"]
+    )]
+    url: Option<String>,
+    /// Model name to request from `--url`.
+    #[arg(long, requires = "url")]
+    remote_model: Option<String>,
+    /// Name of an environment variable holding the API key for `--url`.
+    #[arg(long, requires = "url")]
+    api_key_env: Option<String>,
     /// Transcribe this WAV file instead of recording.
     #[arg(long)]
     wav: Option<PathBuf>,
@@ -214,14 +287,36 @@ fn run_transcribe(args: TranscribeArgs) -> Result<()> {
     eprintln!("system info: {}", aks_stt::system_info());
 
     let t = Instant::now();
-    let defaults = WhisperConfig::new(!args.cpu);
-    let config = WhisperConfig {
-        flash_attn: defaults.flash_attn && !args.no_flash_attn,
-        audio_ctx: args.audio_ctx,
-        ..defaults
+    let mut whisper: Option<WhisperCppEngine> = None;
+    let remote: Option<Box<dyn SttEngine>> =
+        if let (Some(url), Some(model)) = (&args.url, &args.remote_model) {
+            let api_key = read_key(args.api_key_env.as_deref())?;
+            aks_stt::load_engine(aks_stt::SttSpec::OpenAi(aks_stt::OpenAiConfig {
+                base_url: url.clone(),
+                model: model.clone(),
+                api_key,
+                timeout: Duration::from_secs(60),
+            }))
+            .context("loading the remote STT endpoint")
+            .map(Some)?
+        } else {
+            let defaults = WhisperConfig::new(!args.cpu);
+            let config = WhisperConfig {
+                flash_attn: defaults.flash_attn && !args.no_flash_attn,
+                audio_ctx: args.audio_ctx,
+                ..defaults
+            };
+            whisper = Some(
+                WhisperCppEngine::load(&args.model, config)
+                    .with_context(|| format!("loading model {}", args.model.display()))?,
+            );
+            None
+        };
+    let engine: &dyn SttEngine = match (&remote, &whisper) {
+        (Some(r), _) => r.as_ref(),
+        (None, Some(w)) => w,
+        (None, None) => bail!("no engine loaded"),
     };
-    let engine = WhisperCppEngine::load(&args.model, config)
-        .with_context(|| format!("loading model {}", args.model.display()))?;
     let load = t.elapsed();
     eprintln!("model load: {:.0} ms", ms(load));
 
@@ -245,7 +340,10 @@ fn run_transcribe(args: TranscribeArgs) -> Result<()> {
     }
     println!("{}", text.trim());
     if args.profile {
-        let t = engine.profile_encoder(&audio, &opts)?;
+        let Some(w) = &whisper else {
+            bail!("--profile is only available for local whisper models");
+        };
+        let t = w.profile_encoder(&audio, &opts)?;
         eprintln!(
             "profile: mel {:.1} ms, encode {:.0} ms; decode ≈ warm total − these",
             ms(t.mel),
@@ -255,6 +353,48 @@ fn run_transcribe(args: TranscribeArgs) -> Result<()> {
     if let Some(stats) = Stats::from_runs(&runs) {
         eprint!("{}", format_summary(load, audio_secs, &stats));
     }
+    Ok(())
+}
+
+/// Print one descriptor as aligned `field: value` lines.
+fn print_descriptor(d: &ModelDescriptor) {
+    println!("name:       {}", d.name);
+    println!("role:       {:?}", d.role);
+    println!("backend:    {:?}", d.backend);
+    println!("source:     {}", d.source);
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    println!(
+        "size:       {}",
+        opt(d.size_bytes.map(|b| format!("{b} bytes")))
+    );
+    println!("language:   {}", opt(d.language.clone()));
+    println!("info:       {}", opt(d.info.clone()));
+    println!("arch:       {}", opt(d.architecture.clone()));
+    println!(
+        "context:    {}",
+        opt(d.context_length.map(|c| c.to_string()))
+    );
+}
+
+fn run_detect(args: DetectArgs) -> Result<()> {
+    if let Some(dir) = args.scan {
+        let role: Option<ModelRole> = args.role.map(Into::into);
+        let mut found = aks_stt::scan_folder(&dir, 3);
+        found.retain(|d| role.is_none_or(|r| d.role == r));
+        if found.is_empty() {
+            println!("no models found under {}", dir.display());
+        }
+        for (i, d) in found.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            print_descriptor(d);
+        }
+        return Ok(());
+    }
+    let input = args.input.unwrap_or_default();
+    let d = aks_stt::detect(&input, args.role.map(Into::into))?;
+    print_descriptor(&d);
     Ok(())
 }
 
@@ -268,6 +408,8 @@ fn main() -> Result<()> {
         .init();
     match Cli::parse().command {
         Command::Transcribe(args) => run_transcribe(args),
+        Command::Detect(args) => run_detect(args),
+        Command::Models(args) => run_models(args),
     }
 }
 

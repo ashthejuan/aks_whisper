@@ -28,10 +28,10 @@ The following is the project-specific guidance from `CLAUDE.md`.
 
 aks_whisper is a fully local Wispr Flow alternative: hold a hotkey, speak, and get cleaned-up text pasted into whatever text field has focus. It runs on macOS and Windows and is built in Rust with Tauri v2.
 
-**Phases 0 (spike) and 1 (core loop) are implemented**: a Cargo workspace with `core` (config, pipeline state machine, cleanup), `audio` (pre-roll mic, energy VAD), `stt`, `platform` (key hooks, paste, permissions), `app` (Tauri tray app) and `cli` crates. Before writing code, read:
+**Phases 0 (spike), 1 (core loop) and 2 (plug-and-play models) are implemented**: a Cargo workspace with `core` (config, model registry, pipeline state machine, cleanup), `audio` (pre-roll mic, energy VAD), `stt` (whisper-rs, OpenAI-compatible remote STT, model detection, GGUF reader), `download` (resumable, sha256-verified model downloads + default catalog), `platform` (key hooks, paste, permissions), `app` (Tauri tray app) and `cli` crates. Before writing code, read:
 - `context/project-idea.md`: product scope, principles, default models.
 - `context/phases/README.md`: architecture, crate layout, per-OS stack, risks.
-- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`. Phase 1 is built; its notes and the remaining hand-testing are in `context/phases/phase-1-core-loop.md`.
+- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`. Phase 1 is built; its notes and the remaining hand-testing are in `context/phases/phase-1-core-loop.md`. Phase 2 is built; its notes are in `context/phases/phase-2-plug-and-play.md` and the shared contracts (types, detection rules, app command/event contract) in `context/phases/phase-2-design.md`.
 
 When you implement a phase or a major feature, update the matching `context/phases` file with what was built, how, and which files changed. `context/phases/` is gitignored.
 
@@ -39,7 +39,8 @@ When you implement a phase or a major feature, update the matching `context/phas
 
 - `cargo build` / `cargo test` / `cargo clippy --all-targets`: Cargo workspace under `crates/`.
 - `cargo test -p <crate> <test_name>`: run a single test.
-- `cargo run -p cli --release --features coreml -- transcribe [--wav <file>] [--save <file>] [--repeat N]`: record from the mic (Enter stops) or read a WAV, transcribe, print the text and timings. Other flags: `--model`, `--cpu`, `--language`, `--threads`, `--prompt`, `--no-flash-attn`, `--audio-ctx full|auto|N`, `--profile`.
+- `cargo run -p cli --release --features coreml -- transcribe [--wav <file>] [--save <file>] [--repeat N]`: record from the mic (Enter stops) or read a WAV, transcribe, print the text and timings. Other flags: `--model`, `--cpu`, `--language`, `--threads`, `--prompt`, `--no-flash-attn`, `--audio-ctx full|auto|N`, `--profile`. Remote STT instead of a local model: `--url <base> --remote-model <name> [--api-key-env VAR]` (the key is read from the env var, never argv).
+- `cargo run -p cli -- detect <file|folder|url> [--role stt|llm]` / `detect --scan <dir>`: show what model auto-detection makes of an input. `cargo run -p cli -- models <url> [--api-key-env VAR]`: list an OpenAI-compatible endpoint's models.
 - Build prerequisite: `cmake` (whisper-rs-sys compiles whisper.cpp).
 - Models live in `models/` (gitignored): `ggml-large-v3-turbo-q5_0.bin` plus `ggml-large-v3-turbo-encoder.mlmodelc/` for Core ML. The first Core ML load spends about 16 s compiling for the Neural Engine.
 - `cargo run -p cli -- eval` (planned): score STT and cleanup against the personal eval set (`context/phases/eval-ongoing.md`).
@@ -52,7 +53,9 @@ When you implement a phase or a major feature, update the matching `context/phas
 
 Pipeline: hotkey down → mic capture with ~300 ms pre-roll → hotkey up → VAD trim → STT → deterministic cleanup → LLM rewrite (optional) → paste into the focused field. **When the LLM times out, errors, or produces output that fails the guardrails, the app pastes the raw transcript instead. LLM failure must never block insertion.**
 
-Crates: `core` (state machine, traits, config), `audio`, `stt`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`. Planned: `llm`.
+Crates: `core` (state machine, traits, config, model registry), `audio`, `stt`, `download`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`. Planned: `llm`.
+
+Models are registered per role (STT / LLM) in `config.toml` (`[models]`); the app hot-swaps the active STT engine through `aks_stt::load_engine` and rolls the selection back if a load fails. Downloads go to `<OS data dir>/models`. Endpoint API keys live in the OS keychain (service `dev.aks.whisper`, user = model entry id), never in the config.
 
 Key design decisions. Don't undo them without updating `context`:
 - **Pluggable models.** The `SttEngine` and `LlmEngine` traits sit behind auto-detection of the file, folder, or URL the user supplies:

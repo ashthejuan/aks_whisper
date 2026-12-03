@@ -7,6 +7,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::SttOpts;
+use crate::models::{ModelBackend, ModelEntry, ModelRole, ModelsConfig};
 
 /// Whole application config. Every field has a default so partial files load.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -18,13 +19,16 @@ pub struct Config {
     pub insertion: InsertionConfig,
     pub ui: UiConfig,
     pub pipeline: PipelineConfig,
+    /// Registered models and the active selection.
+    pub models: ModelsConfig,
 }
 
 /// Speech-to-text settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SttConfig {
-    /// Path to the model; `None` until the user picks one.
+    /// Legacy single-model path; [`Config::migrate`] moves it into `models`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_path: Option<PathBuf>,
     pub use_gpu: bool,
     /// ISO code, or `"auto"` to detect.
@@ -150,18 +154,82 @@ impl Default for PipelineConfig {
     }
 }
 
+/// Directory where the app stores downloaded models (`<data_dir>/models`).
+pub fn models_dir() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_dir().join("models"))
+}
+
+/// Deterministic model id (`m-` + 12 hex of FNV-1a 64) so repeated migrations of the same
+/// legacy path agree. `DefaultHasher` is not stable across Rust versions, hence FNV by hand.
+fn stable_model_id(source: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in source.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("m-{:012x}", h & 0xffff_ffff_ffff)
+}
+
 impl Config {
     /// Default config file location (`<config_dir>/config.toml`).
     pub fn default_path() -> Option<PathBuf> {
         ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.config_dir().join("config.toml"))
     }
 
+    /// Upgrade older config layouts in place. A legacy `stt.model_path` becomes a registered
+    /// whisper.cpp entry (made active if nothing is) and is cleared. Returns whether anything
+    /// changed, so the caller can save.
+    pub fn migrate(&mut self) -> bool {
+        let Some(legacy) = self.stt.model_path.take() else {
+            return false;
+        };
+        let path = std::path::absolute(&legacy).unwrap_or(legacy);
+        let source = path.to_string_lossy().into_owned();
+        let id = match self
+            .models
+            .stt
+            .iter()
+            .find(|e| e.source == source && e.remote_model.is_none())
+        {
+            Some(existing) => existing.id.clone(),
+            None => {
+                let name = path
+                    .file_name()
+                    .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+                    .into_owned();
+                let id = stable_model_id(&source);
+                self.models.stt.push(ModelEntry {
+                    id: id.clone(),
+                    backend: ModelBackend::WhisperCpp,
+                    name,
+                    source,
+                    size_bytes: None,
+                    language: None,
+                    info: None,
+                    remote_model: None,
+                    has_api_key: false,
+                    timeout_secs: None,
+                    downloaded: false,
+                });
+                id
+            }
+        };
+        if self.models.active(ModelRole::Stt).is_none() {
+            self.models.active_stt = Some(id);
+        }
+        true
+    }
+
     /// Load from `path`; a missing file yields the defaults. Strict: any other error is
     /// returned.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("invalid config file {}", path.display())),
+            Ok(text) => {
+                let mut c: Self = toml::from_str(&text)
+                    .with_context(|| format!("invalid config file {}", path.display()))?;
+                c.migrate();
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -171,16 +239,28 @@ impl Config {
     /// `<name>.corrupt` and defaults are returned with a warning for the UI/log. Other I/O
     /// errors return defaults with a warning and leave the file alone.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        let (c, warning, _) = Self::load_or_default_migrated(path);
+        (c, warning)
+    }
+
+    /// Like [`Config::load_or_default`], also reporting whether [`Config::migrate`] changed
+    /// the loaded file (so the caller can save the upgraded layout once).
+    pub fn load_or_default_migrated(path: &Path) -> (Self, Option<String>, bool) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None, false);
+            }
             Err(e) => {
                 let w = format!("cannot read config {}: {e}; using defaults", path.display());
-                return (Self::default(), Some(w));
+                return (Self::default(), Some(w), false);
             }
         };
-        match toml::from_str(&text) {
-            Ok(c) => (c, None),
+        match toml::from_str::<Self>(&text) {
+            Ok(mut c) => {
+                let migrated = Self::migrate(&mut c);
+                (c, None, migrated)
+            }
             Err(e) => {
                 let mut bad = path.as_os_str().to_owned();
                 bad.push(".corrupt");
@@ -194,7 +274,7 @@ impl Config {
                     path.display(),
                     e.message()
                 );
-                (Self::default(), Some(w))
+                (Self::default(), Some(w), false)
             }
         }
     }
@@ -282,7 +362,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a/b/config.toml");
         let mut c = Config::default();
-        c.stt.model_path = Some("/m/x.bin".into());
         c.insertion.method = InsertMethod::Type;
         c.insertion.type_apps = vec!["com.foo".into()];
         c.save(&p).unwrap();
@@ -336,5 +415,111 @@ mod tests {
         let (_, w) = Config::load_or_default(dir.path());
         assert!(w.is_some());
         assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn models_toml_round_trip() {
+        let mut c = Config::default();
+        let mut e = ModelEntry::from_descriptor(&crate::ModelDescriptor {
+            role: ModelRole::Stt,
+            backend: ModelBackend::WhisperCpp,
+            name: "Whisper".into(),
+            source: "/m/x.bin".into(),
+            size_bytes: Some(42),
+            language: Some("en".into()),
+            info: None,
+            architecture: None,
+            context_length: None,
+        });
+        e.downloaded = true;
+        let id = c.models.add(ModelRole::Stt, e);
+        c.models.set_active(ModelRole::Stt, Some(&id)).unwrap();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[[models.stt]]"), "{text}");
+        assert!(!text.contains("model_path"));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn migrate_legacy_model_path() {
+        let mut c: Config = toml::from_str("[stt]\nmodel_path = \"/m/ggml-x.bin\"\n").unwrap();
+        assert!(c.migrate());
+        assert!(c.stt.model_path.is_none());
+        let a = c.models.active(ModelRole::Stt).unwrap();
+        assert_eq!(a.name, "ggml-x.bin");
+        assert_eq!(
+            a.source,
+            std::path::absolute("/m/ggml-x.bin")
+                .unwrap()
+                .to_string_lossy()
+        );
+        assert_eq!(a.backend, ModelBackend::WhisperCpp);
+        assert!(!c.migrate());
+        assert_eq!(c.models.stt.len(), 1);
+    }
+
+    #[test]
+    fn migrate_is_idempotent_across_loads() {
+        let text = "[stt]\nmodel_path = \"/m/z.bin\"\n";
+        let mut a: Config = toml::from_str(text).unwrap();
+        let mut b: Config = toml::from_str(text).unwrap();
+        a.migrate();
+        b.migrate();
+        assert_eq!(a.models, b.models);
+        assert_eq!(a.models.stt.len(), 1);
+        // An existing entry with the same source is not overwritten.
+        let id = a.models.stt[0].id.clone();
+        a.models.stt[0].has_api_key = true;
+        a.stt.model_path = Some("/m/z.bin".into());
+        assert!(a.migrate());
+        assert_eq!(a.models.stt.len(), 1);
+        assert_eq!(a.models.stt[0].id, id);
+        assert!(a.models.stt[0].has_api_key);
+    }
+
+    #[test]
+    fn migrate_keeps_existing_active() {
+        let mut c = Config::default();
+        let first = c.models.add(
+            ModelRole::Stt,
+            ModelEntry::from_descriptor(&crate::ModelDescriptor {
+                role: ModelRole::Stt,
+                backend: ModelBackend::WhisperCpp,
+                name: "a".into(),
+                source: "/a.bin".into(),
+                size_bytes: None,
+                language: None,
+                info: None,
+                architecture: None,
+                context_length: None,
+            }),
+        );
+        c.models.set_active(ModelRole::Stt, Some(&first)).unwrap();
+        c.stt.model_path = Some("/b.bin".into());
+        assert!(c.migrate());
+        assert_eq!(c.models.stt.len(), 2);
+        assert_eq!(c.models.active_stt.as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn load_paths_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "[stt]\nmodel_path = \"/m/y.bin\"\n").unwrap();
+        assert_eq!(Config::load(&p).unwrap().models.stt.len(), 1);
+        let (c, w) = Config::load_or_default(&p);
+        assert!(w.is_none());
+        assert!(c.stt.model_path.is_none() && c.models.active(ModelRole::Stt).is_some());
+        let (_, _, migrated) = Config::load_or_default_migrated(&p);
+        assert!(migrated);
+        c.save(&p).unwrap();
+        let (_, _, migrated) = Config::load_or_default_migrated(&p);
+        assert!(
+            !migrated,
+            "a saved migrated config needs no further migration"
+        );
+        let (_, _, migrated) = Config::load_or_default_migrated(&dir.path().join("none.toml"));
+        assert!(!migrated);
     }
 }

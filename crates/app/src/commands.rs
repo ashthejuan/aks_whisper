@@ -1,20 +1,40 @@
 //! Tauri commands invoked from the settings and onboarding windows.
 //!
 //! All are `async` so they run on the async runtime instead of the main thread (several
-//! block briefly: device enumeration, opening the mic, registering shortcuts).
+//! block briefly: device enumeration, opening the mic, registering shortcuts). Anything that
+//! touches the network, the keychain or model files runs in `spawn_blocking`.
+//!
+//! The JSON shapes are documented in `context/phases/phase-2-design.md`, section
+//! "App command contract".
 
-use aks_core::{Config, HotkeyMode};
+use std::time::Duration;
+
+use aks_core::{Config, HotkeyMode, ModelDescriptor, ModelRole};
 use aks_platform::permissions::{self, Permission, PermissionState};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
+use crate::downloads::{self, DefaultView};
+use crate::models::{self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult};
 use crate::status::StatusView;
 use crate::window;
-use crate::{hotkeys, settings};
+use crate::{hotkeys, secrets, settings};
 
 type CmdResult<T> = Result<T, String>;
+
+/// Timeout for "Test connection".
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run blocking work off the async runtime's worker threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 /// Longest we wait for the file picker to report a choice.
 const PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -47,6 +67,8 @@ pub struct Permissions {
     pub hook_running: bool,
     /// Whether the trigger is a single modifier, so the hook (Input Monitoring) is required.
     pub needs_hook: bool,
+    /// A speech model is selected (an active entry, or the dev default).
+    pub has_speech_model: bool,
 }
 
 /// Validated hotkey with a plain-language description.
@@ -75,10 +97,11 @@ fn parse_permission(name: &str) -> CmdResult<Permission> {
     }
 }
 
-/// The config as the app uses it (including the in-memory dev-default model, if any).
+/// The saved config. Models are listed with `list_models`; the settings form must not edit
+/// `models` or `stt.model_path` (a save ignores both).
 #[tauri::command]
 pub async fn get_config(state: State<'_, AppState>) -> CmdResult<Config> {
-    Ok(state.effective_config())
+    Ok(lock(&state.config).clone())
 }
 
 /// Save and apply settings. Runs on a blocking worker: applying waits for the main thread
@@ -136,6 +159,7 @@ pub async fn permission_status(state: State<'_, AppState>) -> CmdResult<Permissi
         secure_input: permissions::secure_input_enabled(),
         hook_running: lock(&state.hotkeys).hook_running(),
         needs_hook: state.trigger_is_modifier(),
+        has_speech_model: state.has_speech_model(),
     })
 }
 
@@ -150,21 +174,26 @@ pub async fn open_permission_settings(name: String) -> CmdResult<()> {
     permissions::open_settings(parse_permission(&name)?).map_err(|e| format!("{e:#}"))
 }
 
-/// Native file picker for a model file. `None` when cancelled.
+/// Native picker for a model: a `.bin`/`.gguf` file, or (with `directory`) an ONNX model
+/// folder. Parented to the calling window. `None` when cancelled.
 #[tauri::command]
-pub async fn pick_model_file(app: AppHandle) -> CmdResult<Option<String>> {
+pub async fn pick_model_path(window: WebviewWindow, directory: bool) -> CmdResult<Option<String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Choose a Whisper model")
-        .add_filter("Whisper model (ggml .bin)", &["bin"]);
-    if let Some(win) = app.get_webview_window(window::SETTINGS) {
-        dialog = dialog.set_parent(&win);
+    let dialog = window.app_handle().dialog().file().set_parent(&window);
+    if directory {
+        dialog
+            .set_title("Choose a model folder")
+            .pick_folder(move |path| {
+                let _ = tx.send(path);
+            });
+    } else {
+        dialog
+            .set_title("Choose a model file")
+            .add_filter("Models (ggml .bin, GGUF)", &["bin", "gguf"])
+            .pick_file(move |path| {
+                let _ = tx.send(path);
+            });
     }
-    dialog.pick_file(move |path| {
-        let _ = tx.send(path);
-    });
     // The callback always runs (with `None` on cancel) or is dropped, which closes the
     // channel; the timeout only guards against a dialog that never reports back.
     let picked = tauri::async_runtime::spawn_blocking(move || {
@@ -175,6 +204,124 @@ pub async fn pick_model_file(app: AppHandle) -> CmdResult<Option<String>> {
     Ok(picked
         .and_then(|p| p.into_path().ok())
         .map(|p| p.display().to_string()))
+}
+
+/// Registered models per role, with the active selection.
+#[tauri::command]
+pub async fn list_models(app: AppHandle) -> CmdResult<ModelsView> {
+    blocking(move || models::list(&app)).await
+}
+
+/// Detect what a path or URL is, without registering it (no network access).
+#[tauri::command]
+pub async fn inspect_model(input: String, role: ModelRole) -> CmdResult<ModelDescriptor> {
+    blocking(move || aks_stt::detect(&input, Some(role)).map_err(|e| e.to_string())).await
+}
+
+/// Detect and register a model (see the contract for the key and activation rules).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_model(
+    app: AppHandle,
+    input: String,
+    role: ModelRole,
+    remote_model: Option<String>,
+    api_key: Option<String>,
+    timeout_secs: Option<u64>,
+    activate: bool,
+) -> CmdResult<EntryView> {
+    let req = AddRequest {
+        input,
+        role,
+        remote_model,
+        api_key,
+        timeout_secs,
+        activate,
+    };
+    blocking(move || models::add(&app, req)).await
+}
+
+/// Unregister a model; with `delete_file`, also delete a downloaded file from the models
+/// folder.
+#[tauri::command]
+pub async fn remove_model(
+    app: AppHandle,
+    role: ModelRole,
+    id: String,
+    delete_file: bool,
+) -> CmdResult<RemoveResult> {
+    blocking(move || models::remove(&app, role, &id, delete_file)).await
+}
+
+/// Select the active model for a role (`null` clears it). Speech models hot-swap.
+#[tauri::command]
+pub async fn set_active_model(
+    app: AppHandle,
+    role: ModelRole,
+    id: Option<String>,
+) -> CmdResult<()> {
+    blocking(move || models::set_active(&app, role, id)).await
+}
+
+/// List the models an OpenAI-compatible endpoint offers. Without `api_key`, the key stored
+/// for `entry_id` is used, but only when `url` is that entry's endpoint.
+#[tauri::command]
+pub async fn test_endpoint(
+    app: AppHandle,
+    url: String,
+    api_key: Option<String>,
+    entry_id: Option<String>,
+) -> CmdResult<Vec<String>> {
+    blocking(move || {
+        let base = aks_stt::openai::normalize_base_url(&url).map_err(|e| format!("{e:#}"))?;
+        let key = match secrets::key_action(api_key.as_deref()) {
+            secrets::KeyAction::Set(k) => Some(k),
+            secrets::KeyAction::Keep => match entry_id {
+                Some(id) if stored_key_allowed(&app, &id, &base) => secrets::get_api_key(&id)?,
+                _ => None,
+            },
+        };
+        aks_stt::list_models(&base, key.as_deref(), TEST_TIMEOUT).map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+/// Whether entry `id` has a stored key and its endpoint is `base` (a stored key is never
+/// sent anywhere else).
+fn stored_key_allowed(app: &AppHandle, id: &str, base: &str) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let cfg = lock(&state.config);
+    [ModelRole::Stt, ModelRole::Llm]
+        .into_iter()
+        .filter_map(|r| cfg.models.get(r, id))
+        .any(|e| e.has_api_key && e.source == base)
+}
+
+/// Find models in a folder (or the usual places when `dir` is null).
+#[tauri::command]
+pub async fn scan_models(app: AppHandle, dir: Option<String>) -> CmdResult<Vec<ScanResult>> {
+    blocking(move || models::scan(&app, dir)).await
+}
+
+/// The built-in downloadable models with install and download state.
+#[tauri::command]
+pub async fn default_models(app: AppHandle) -> CmdResult<Vec<DefaultView>> {
+    blocking(move || Ok(downloads::default_views(&app))).await
+}
+
+/// Start (or keep running) the download of default model `id`.
+#[tauri::command]
+pub async fn start_download(app: AppHandle, id: String, activate: bool) -> CmdResult<()> {
+    downloads::start(&app, &id, activate)
+}
+
+/// Cancel a running download (the partial file is kept for resuming).
+#[tauri::command]
+pub async fn cancel_download(app: AppHandle, id: String) -> CmdResult<()> {
+    downloads::cancel(&app, &id);
+    Ok(())
 }
 
 #[tauri::command]

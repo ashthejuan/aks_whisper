@@ -6,9 +6,12 @@
 
 mod app;
 mod commands;
+mod downloads;
 mod hotkeys;
 mod mic;
 mod model;
+mod models;
+mod secrets;
 mod settings;
 mod sink;
 mod sound;
@@ -47,7 +50,17 @@ fn run() -> tauri::Result<()> {
             commands::permission_status,
             commands::request_permission,
             commands::open_permission_settings,
-            commands::pick_model_file,
+            commands::pick_model_path,
+            commands::list_models,
+            commands::inspect_model,
+            commands::add_model,
+            commands::remove_model,
+            commands::set_active_model,
+            commands::test_endpoint,
+            commands::scan_models,
+            commands::default_models,
+            commands::start_download,
+            commands::cancel_download,
             commands::pipeline_state,
             commands::finish_onboarding,
             commands::open_settings,

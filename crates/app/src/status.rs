@@ -13,10 +13,10 @@ const MAX_LINE_CHARS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ModelStatus {
-    /// No model path configured (and no dev default found).
+    /// No speech model selected (and no dev default found).
     Missing,
-    /// Loading on a background thread.
-    Loading { path: String },
+    /// Loading on a background thread; `name` is the entry's display name.
+    Loading { name: String },
     /// Loaded and handed to the pipeline.
     Ready { name: String, load_ms: u64 },
     /// The last load failed.
@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(s.line(), "Microphone permission needed — open Permissions…");
         s.hotkey_error = Some("grant Input Monitoring".into());
         assert!(s.line().starts_with("Hotkey unavailable"));
-        s.model = ModelStatus::Loading { path: "x".into() };
+        s.model = ModelStatus::Loading { name: "x".into() };
         assert_eq!(s.line(), "Loading model…");
         s.notice = Some((1, "No speech detected".into()));
         assert_eq!(s.line(), "No speech detected");
