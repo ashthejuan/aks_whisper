@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use aks_audio::{Recorder, convert, wav};
-use aks_core::{SAMPLE_RATE, SttEngine, SttOpts};
+use aks_core::{ModelDescriptor, ModelRole, SAMPLE_RATE, SttEngine, SttOpts};
 use aks_stt::{AudioCtx, WhisperConfig, WhisperCppEngine};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -21,6 +21,36 @@ struct Cli {
 enum Command {
     /// Record from the mic (or read a WAV) and transcribe, printing timings.
     Transcribe(TranscribeArgs),
+    /// Identify a model file, folder or URL (no loading, no network) and print what it is.
+    Detect(DetectArgs),
+}
+
+#[derive(clap::Args)]
+struct DetectArgs {
+    /// A model file, folder or http(s) URL. Omit when using `--scan`.
+    #[arg(required_unless_present = "scan", conflicts_with = "scan")]
+    input: Option<String>,
+    /// Restrict to a role; a model of the other role is an error (with `--scan`, it is filtered out).
+    #[arg(long, value_enum)]
+    role: Option<RoleArg>,
+    /// Instead, scan this folder (3 levels deep) and list every model found.
+    #[arg(long)]
+    scan: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RoleArg {
+    Stt,
+    Llm,
+}
+
+impl From<RoleArg> for ModelRole {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Stt => ModelRole::Stt,
+            RoleArg::Llm => ModelRole::Llm,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -258,6 +288,48 @@ fn run_transcribe(args: TranscribeArgs) -> Result<()> {
     Ok(())
 }
 
+/// Print one descriptor as aligned `field: value` lines.
+fn print_descriptor(d: &ModelDescriptor) {
+    println!("name:       {}", d.name);
+    println!("role:       {:?}", d.role);
+    println!("backend:    {:?}", d.backend);
+    println!("source:     {}", d.source);
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+    println!(
+        "size:       {}",
+        opt(d.size_bytes.map(|b| format!("{b} bytes")))
+    );
+    println!("language:   {}", opt(d.language.clone()));
+    println!("info:       {}", opt(d.info.clone()));
+    println!("arch:       {}", opt(d.architecture.clone()));
+    println!(
+        "context:    {}",
+        opt(d.context_length.map(|c| c.to_string()))
+    );
+}
+
+fn run_detect(args: DetectArgs) -> Result<()> {
+    if let Some(dir) = args.scan {
+        let role: Option<ModelRole> = args.role.map(Into::into);
+        let mut found = aks_stt::scan_folder(&dir, 3);
+        found.retain(|d| role.is_none_or(|r| d.role == r));
+        if found.is_empty() {
+            println!("no models found under {}", dir.display());
+        }
+        for (i, d) in found.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            print_descriptor(d);
+        }
+        return Ok(());
+    }
+    let input = args.input.unwrap_or_default();
+    let d = aks_stt::detect(&input, args.role.map(Into::into))?;
+    print_descriptor(&d);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -268,6 +340,7 @@ fn main() -> Result<()> {
         .init();
     match Cli::parse().command {
         Command::Transcribe(args) => run_transcribe(args),
+        Command::Detect(args) => run_detect(args),
     }
 }
 

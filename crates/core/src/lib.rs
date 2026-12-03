@@ -3,6 +3,7 @@
 pub mod cleanup;
 pub mod config;
 pub mod hotkey;
+pub mod models;
 pub mod pipeline;
 
 pub use cleanup::clean_transcript;
@@ -11,6 +12,9 @@ pub use config::{
     SttConfig, UiConfig,
 };
 pub use hotkey::{ModifierKey, Trigger};
+pub use models::{
+    ModelBackend, ModelDescriptor, ModelEntry, ModelRole, ModelsConfig, new_model_id,
+};
 pub use pipeline::{
     Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions, PipelineState,
 };

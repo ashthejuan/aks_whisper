@@ -16,6 +16,8 @@ aks-core = { path = "../core" }
 whisper-rs = { workspace = true, features = ["tracing_backend"] }
 anyhow.workspace = true
 tracing.workspace = true
+directories = "6"
 
 [dev-dependencies]
 hound.workspace = true
+tempfile = "3"
