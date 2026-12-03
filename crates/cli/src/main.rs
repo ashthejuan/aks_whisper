@@ -202,6 +202,7 @@ fn stt_opts(args: &TranscribeArgs) -> SttOpts {
         language,
         n_threads: args.threads,
         initial_prompt: args.prompt.clone(),
+        abort: None,
     }
 }
 
