@@ -21,6 +21,10 @@ mod backend {
     pub(super) fn paste_text(_text: &str, _restore_delay: Duration) -> anyhow::Result<()> {
         anyhow::bail!("clipboard paste is only supported on macOS and Windows")
     }
+
+    pub(super) fn preflight() -> Result<(), super::InsertError> {
+        Ok(())
+    }
 }
 
 use std::time::Duration;
@@ -29,6 +33,34 @@ use anyhow::anyhow;
 use enigo::{Enigo, Keyboard, Settings};
 
 use crate::frontmost::frontmost_app;
+
+/// Why insertion is impossible right now. Returned as the source of the `anyhow::Error` from
+/// [`paste_text`], [`type_text`] and [`Inserter`]'s `insert`, so callers can
+/// `err.downcast_ref::<InsertError>()` and show a notice. Typing is not attempted as a fallback
+/// for these, because it would fail the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertError {
+    /// macOS Secure Input is on (a password field or another app enabled it), so synthetic key
+    /// events are blocked.
+    SecureInput,
+    /// macOS Accessibility permission is missing, so synthetic key events are dropped.
+    NoAccessibility,
+}
+
+impl std::fmt::Display for InsertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InsertError::SecureInput => {
+                "Secure Input is on (a password field may have focus); text cannot be inserted"
+            }
+            InsertError::NoAccessibility => {
+                "Accessibility permission is missing; text cannot be inserted"
+            }
+        })
+    }
+}
+
+impl std::error::Error for InsertError {}
 
 /// Default wait between sending the paste shortcut and restoring the clipboard.
 pub const DEFAULT_RESTORE_DELAY: Duration = Duration::from_millis(150);
@@ -113,6 +145,9 @@ impl aks_core::TextSink for Inserter {
         match self.opts.method_for(app.as_deref()) {
             InsertMethod::Type => type_text(text),
             InsertMethod::Paste => paste_text(text, self.opts.restore_delay).or_else(|e| {
+                if e.downcast_ref::<InsertError>().is_some() {
+                    return Err(e);
+                }
                 tracing::warn!("paste failed ({e:#}); typing instead");
                 type_text(text)
             }),
@@ -124,22 +159,29 @@ impl aks_core::TextSink for Inserter {
 ///
 /// The restore is skipped when the clipboard changed after we wrote to it (the user or a
 /// clipboard manager copied something). An `Err` means the paste shortcut was **not** sent,
-/// so falling back to typing cannot insert the text twice. On macOS, posting ⌘V needs the
-/// Accessibility permission; without it the OS drops the event silently.
+/// so falling back to typing cannot insert the text twice. On macOS this fails with
+/// [`InsertError`] when Secure Input is on or Accessibility is missing. Our clipboard writes
+/// are marked transient so clipboard managers/history skip them.
 pub fn paste_text(text: &str, restore_delay: Duration) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    backend::preflight()?;
     backend::paste_text(text, restore_delay)
 }
 
 /// Type `text` as synthesized keystrokes (slower than paste, but works where paste is blocked).
+/// Fails with [`InsertError`] in the same cases as [`paste_text`].
 pub fn type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    let mut enigo =
-        Enigo::new(&Settings::default()).map_err(|e| anyhow!("could not start typing: {e}"))?;
+    backend::preflight()?;
+    let settings = Settings {
+        windows_dw_extra_info: Some(crate::INJECTED_MARKER),
+        ..Settings::default()
+    };
+    let mut enigo = Enigo::new(&settings).map_err(|e| anyhow!("could not start typing: {e}"))?;
     enigo
         .text(text)
         .map_err(|e| anyhow!("typing the text failed: {e}"))
@@ -190,6 +232,20 @@ mod tests {
             ..InsertOptions::default()
         });
         assert_eq!(i.options().method, InsertMethod::Type);
+    }
+
+    #[test]
+    fn insert_error_is_downcastable() {
+        let e = anyhow::Error::new(InsertError::SecureInput);
+        assert_eq!(
+            e.downcast_ref::<InsertError>(),
+            Some(&InsertError::SecureInput)
+        );
+        assert!(
+            InsertError::NoAccessibility
+                .to_string()
+                .contains("Accessibility")
+        );
     }
 
     #[test]

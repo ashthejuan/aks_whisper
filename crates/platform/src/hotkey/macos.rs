@@ -12,11 +12,11 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use super::{HookKey, Msg, RawKey};
+use super::{ALL_KEYS, HookKey, Msg, RawKey};
 use crate::thread_util::BoundedThread;
 
 /// How long the run loop sleeps between checks of the stop flag (seconds).
@@ -35,27 +35,76 @@ const NX_DEVICE_RCMD: u64 = 0x0000_0010;
 const NX_DEVICE_LALT: u64 = 0x0000_0020;
 const NX_DEVICE_RALT: u64 = 0x0000_0040;
 const NX_DEVICE_RCTL: u64 = 0x0000_2000;
+/// All device-dependent bits above. Some (virtual or remapped) keyboards set none of them.
+const NX_DEVICE_ALL: u64 = NX_DEVICE_LCTL
+    | NX_DEVICE_LSHIFT
+    | NX_DEVICE_RSHIFT
+    | NX_DEVICE_LCMD
+    | NX_DEVICE_RCMD
+    | NX_DEVICE_LALT
+    | NX_DEVICE_RALT
+    | NX_DEVICE_RCTL;
 
 /// Every key can be a trigger on macOS.
 pub(super) fn supports(_key: HookKey) -> bool {
     true
 }
 
-/// Map a `flagsChanged` keycode to its modifier and the flag bit that is set while it is down.
-fn modifier_for_keycode(keycode: u16) -> Option<(HookKey, u64)> {
-    let entry = match keycode {
-        59 => (HookKey::LeftCtrl, NX_DEVICE_LCTL),
-        62 => (HookKey::RightCtrl, NX_DEVICE_RCTL),
-        56 => (HookKey::LeftShift, NX_DEVICE_LSHIFT),
-        60 => (HookKey::RightShift, NX_DEVICE_RSHIFT),
-        58 => (HookKey::LeftAlt, NX_DEVICE_LALT),
-        61 => (HookKey::RightAlt, NX_DEVICE_RALT),
-        55 => (HookKey::LeftMeta, NX_DEVICE_LCMD),
-        54 => (HookKey::RightMeta, NX_DEVICE_RCMD),
-        63 => (HookKey::Fn, CGEventFlags::MaskSecondaryFn.0),
+/// Map a `flagsChanged` keycode to its modifier.
+fn modifier_for_keycode(keycode: u16) -> Option<HookKey> {
+    let key = match keycode {
+        59 => HookKey::LeftCtrl,
+        62 => HookKey::RightCtrl,
+        56 => HookKey::LeftShift,
+        60 => HookKey::RightShift,
+        58 => HookKey::LeftAlt,
+        61 => HookKey::RightAlt,
+        55 => HookKey::LeftMeta,
+        54 => HookKey::RightMeta,
+        63 => HookKey::Fn,
         _ => return None,
     };
-    Some(entry)
+    Some(key)
+}
+
+/// The device-dependent bit and the generic (either side) bit set while `key` is down.
+fn flag_masks(key: HookKey) -> (u64, u64) {
+    match key {
+        HookKey::LeftCtrl => (NX_DEVICE_LCTL, CGEventFlags::MaskControl.0),
+        HookKey::RightCtrl => (NX_DEVICE_RCTL, CGEventFlags::MaskControl.0),
+        HookKey::LeftShift => (NX_DEVICE_LSHIFT, CGEventFlags::MaskShift.0),
+        HookKey::RightShift => (NX_DEVICE_RSHIFT, CGEventFlags::MaskShift.0),
+        HookKey::LeftAlt => (NX_DEVICE_LALT, CGEventFlags::MaskAlternate.0),
+        HookKey::RightAlt => (NX_DEVICE_RALT, CGEventFlags::MaskAlternate.0),
+        HookKey::LeftMeta => (NX_DEVICE_LCMD, CGEventFlags::MaskCommand.0),
+        HookKey::RightMeta => (NX_DEVICE_RCMD, CGEventFlags::MaskCommand.0),
+        HookKey::Fn => (
+            CGEventFlags::MaskSecondaryFn.0,
+            CGEventFlags::MaskSecondaryFn.0,
+        ),
+    }
+}
+
+/// Whether `key` is down according to `flags`. Uses the left/right device bits when the
+/// keyboard reports any, else falls back to the generic modifier bit.
+fn is_down_in(key: HookKey, flags: u64) -> bool {
+    let (device, generic) = flag_masks(key);
+    let mask = if flags & NX_DEVICE_ALL != 0 {
+        device
+    } else {
+        generic
+    };
+    flags & mask != 0
+}
+
+/// Current modifier flags of the whole login session (hardware and posted events).
+fn session_flags() -> u64 {
+    CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0
+}
+
+/// Whether `key` is currently held, per the session's modifier state.
+pub(super) fn key_is_down(key: HookKey) -> Option<bool> {
+    Some(is_down_in(key, session_flags()))
 }
 
 /// Translate a tap event into a [`RawKey`]. Pure, so it is unit-testable.
@@ -66,12 +115,10 @@ fn translate(
     autorepeat: bool,
 ) -> Option<RawKey> {
     match event_type {
-        CGEventType::FlagsChanged => {
-            modifier_for_keycode(keycode).map(|(key, mask)| RawKey::Modifier {
-                key,
-                down: flags & mask != 0,
-            })
-        }
+        CGEventType::FlagsChanged => modifier_for_keycode(keycode).map(|key| RawKey::Modifier {
+            key,
+            down: is_down_in(key, flags),
+        }),
         CGEventType::KeyDown if keycode == KEYCODE_ESCAPE => Some(RawKey::Escape {
             down: true,
             repeat: autorepeat,
@@ -249,6 +296,16 @@ fn reenable(ctx: &TapContext) {
         // thread and cleared before that is dropped; callbacks only run on that thread.
         CGEvent::tap_enable(unsafe { tap.as_ref() }, true);
     }
+    resync(ctx);
+}
+
+/// After the tap was disabled it may have missed key-ups: report every modifier that is no
+/// longer held so the dispatcher can end a stale hold.
+fn resync(ctx: &TapContext) {
+    let flags = session_flags();
+    for key in ALL_KEYS.into_iter().filter(|k| !is_down_in(*k, flags)) {
+        let _ = ctx.tx.send(Msg::Raw(RawKey::Released(key)));
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +336,25 @@ mod tests {
         );
         assert_eq!(
             up,
+            Some(RawKey::Modifier {
+                key: HookKey::RightAlt,
+                down: false
+            })
+        );
+    }
+
+    #[test]
+    fn falls_back_to_generic_flags_without_device_bits() {
+        let alt = CGEventFlags::MaskAlternate.0;
+        assert_eq!(
+            translate(CGEventType::FlagsChanged, 61, alt, false),
+            Some(RawKey::Modifier {
+                key: HookKey::RightAlt,
+                down: true
+            })
+        );
+        assert_eq!(
+            translate(CGEventType::FlagsChanged, 61, 0, false),
             Some(RawKey::Modifier {
                 key: HookKey::RightAlt,
                 down: false

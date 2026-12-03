@@ -10,6 +10,11 @@ pub(super) fn supports(_key: HookKey) -> bool {
     false
 }
 
+/// Key state is unknown.
+pub(super) fn key_is_down(_key: HookKey) -> Option<bool> {
+    None
+}
+
 /// Never constructed.
 pub(super) struct Backend;
 

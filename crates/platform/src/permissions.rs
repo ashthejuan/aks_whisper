@@ -54,6 +54,15 @@ pub fn open_settings(p: Permission) -> anyhow::Result<()> {
     imp::open_settings(p)
 }
 
+/// Whether this process may post synthetic input (macOS Accessibility). Never prompts.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn accessibility_granted() -> bool {
+    matches!(
+        imp::accessibility(),
+        PermissionState::Granted | PermissionState::NotApplicable
+    )
+}
+
 /// Whether macOS Secure Input is on (a password field or app has it enabled). While it is,
 /// the key hook receives nothing and pasting is blocked. Always `false` on other OSes.
 pub fn secure_input_enabled() -> bool {
@@ -175,13 +184,12 @@ mod imp {
 mod imp {
     use super::{Permission, PermissionState};
 
-    /// Windows privacy toggles are not simply queryable; assume granted (best effort).
+    #[cfg(windows)]
+    pub(super) use super::win::{microphone, open_settings};
+
+    #[cfg(not(windows))]
     pub(super) fn microphone() -> PermissionState {
-        if cfg!(windows) {
-            PermissionState::Granted
-        } else {
-            PermissionState::NotApplicable
-        }
+        PermissionState::NotApplicable
     }
 
     pub(super) fn accessibility() -> PermissionState {
@@ -195,23 +203,6 @@ mod imp {
     /// No prompts exist; nothing to do.
     pub(super) fn request(_p: Permission) {}
 
-    #[cfg(windows)]
-    pub(super) fn open_settings(p: Permission) -> anyhow::Result<()> {
-        use anyhow::Context;
-        match p {
-            Permission::Microphone => {
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", "", "ms-settings:privacy-microphone"])
-                    .spawn()
-                    .context("could not open Windows Settings")?;
-                Ok(())
-            }
-            Permission::Accessibility | Permission::InputMonitoring => {
-                anyhow::bail!("{p:?} has no settings page on Windows")
-            }
-        }
-    }
-
     #[cfg(not(windows))]
     pub(super) fn open_settings(p: Permission) -> anyhow::Result<()> {
         anyhow::bail!("{p:?} settings are not available on this OS")
@@ -219,6 +210,84 @@ mod imp {
 
     pub(super) fn secure_input_enabled() -> bool {
         false
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+
+    use super::{Permission, PermissionState};
+
+    const CONSENT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    /// The per-app toggle for classic (non-Store) desktop apps like this one.
+    const CONSENT_KEY_DESKTOP: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
+
+    /// Best effort from the privacy consent store: "Deny" on the global or desktop-app toggle
+    /// means denied; anything else (including a missing value) is treated as granted.
+    pub(super) fn microphone() -> PermissionState {
+        let denied = [CONSENT_KEY, CONSENT_KEY_DESKTOP]
+            .into_iter()
+            .any(|key| read_consent(key).is_some_and(|v| v.eq_ignore_ascii_case("Deny")));
+        if denied {
+            PermissionState::Denied
+        } else {
+            PermissionState::Granted
+        }
+    }
+
+    /// Read the `Value` string under `HKCU\{subkey}`.
+    fn read_consent(subkey: &str) -> Option<String> {
+        let mut buf = [0u16; 32];
+        let mut size = u32::try_from(std::mem::size_of_val(&buf)).ok()?;
+        // SAFETY: `buf` has `size` writable bytes; `size` receives the byte count written.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(subkey),
+                w!("Value"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let chars = usize::try_from(size).ok()? / 2;
+        let text = buf.get(..chars)?;
+        let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+        Some(String::from_utf16_lossy(&text[..end]))
+    }
+
+    pub(super) fn open_settings(p: Permission) -> anyhow::Result<()> {
+        if p != Permission::Microphone {
+            anyhow::bail!("{p:?} has no settings page on Windows");
+        }
+        // SAFETY: all strings are valid null-terminated wide strings; no parent window.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("ms-settings:privacy-microphone"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW returns a value greater than 32 on success.
+        if result.0 as usize <= 32 {
+            anyhow::bail!(
+                "could not open Windows Settings (code {})",
+                result.0 as usize
+            );
+        }
+        Ok(())
     }
 }
 

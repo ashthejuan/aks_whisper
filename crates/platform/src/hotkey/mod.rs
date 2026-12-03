@@ -4,6 +4,12 @@
 //! only translates OS events into [`RawKey`]s, which it forwards over a channel. A dispatcher
 //! thread owns the platform-independent [`HookState`] and calls the user's callback, so a slow
 //! callback can never stall the OS hook (macOS disables slow taps; Windows drops slow hooks).
+//!
+//! Notes:
+//! - On macOS, holding Fn/Globe as the trigger may still open the emoji picker or switch input
+//!   sources, depending on the "Press 🌐 key to" setting; the hook only listens.
+//! - Dropping a [`KeyHook`] from inside its own callback cannot join the dispatcher thread (it
+//!   is the current thread), so that thread is detached after the ~500 ms stop timeout.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -46,6 +52,20 @@ pub enum HookKey {
     Fn,
 }
 
+/// Every [`HookKey`], for resyncing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const ALL_KEYS: [HookKey; 9] = [
+    HookKey::LeftCtrl,
+    HookKey::RightCtrl,
+    HookKey::LeftShift,
+    HookKey::RightShift,
+    HookKey::LeftAlt,
+    HookKey::RightAlt,
+    HookKey::LeftMeta,
+    HookKey::RightMeta,
+    HookKey::Fn,
+];
+
 impl HookKey {
     /// Whether this key can be used as a trigger on the current OS.
     pub fn is_supported(self) -> bool {
@@ -76,6 +96,9 @@ pub(crate) enum RawKey {
     Escape { down: bool, repeat: bool },
     /// Any other (non-modifier) key went down.
     OtherDown,
+    /// Resync hint: the OS reports this modifier as not held (e.g. after the hook was
+    /// disabled and missed its key-up). Only ever ends a hold, never starts one.
+    Released(HookKey),
 }
 
 /// Messages to the dispatcher thread.
@@ -115,7 +138,13 @@ impl HookState {
             RawKey::Modifier { key, down } => self.on_modifier(key, down),
             RawKey::Escape { down, repeat } => self.on_escape(down, repeat),
             RawKey::OtherDown => self.on_other_down(),
+            RawKey::Released(key) => self.on_modifier(key, false),
         }
+    }
+
+    /// The trigger, if it is currently tracked as held.
+    pub(crate) fn held_trigger(&self) -> Option<HookKey> {
+        self.trigger.filter(|_| self.trigger_down)
     }
 
     fn on_modifier(&mut self, key: HookKey, down: bool) -> Option<HookEvent> {
@@ -165,7 +194,7 @@ impl KeyHook {
         ensure_supported(trigger)?;
         let (tx, rx) = mpsc::channel();
         let dispatcher = BoundedThread::spawn("aks-hotkey-dispatch", move || {
-            dispatch_loop(rx, trigger, on_event)
+            dispatch_loop(rx, trigger, backend::key_is_down, on_event)
         })?;
         let backend = match backend::Backend::start(tx.clone()) {
             Ok(b) => b,
@@ -217,8 +246,23 @@ fn ensure_supported(trigger: Option<HookKey>) -> anyhow::Result<()> {
     }
 }
 
-fn dispatch_loop(rx: Receiver<Msg>, trigger: Option<HookKey>, on_event: impl Fn(HookEvent)) {
+/// Asks the OS whether a key is physically held; `None` when the backend can't tell.
+type KeyProbe = fn(HookKey) -> Option<bool>;
+
+fn dispatch_loop(
+    rx: Receiver<Msg>,
+    trigger: Option<HookKey>,
+    probe: KeyProbe,
+    on_event: impl Fn(HookEvent),
+) {
     let mut state = HookState::new(trigger);
+    let emit = |event: Option<HookEvent>| {
+        if let Some(event) = event
+            && catch_unwind(AssertUnwindSafe(|| on_event(event))).is_err()
+        {
+            tracing::error!(?event, "hotkey callback panicked");
+        }
+    };
     while let Ok(msg) = rx.recv() {
         let raw = match msg {
             Msg::Stop => break,
@@ -228,12 +272,21 @@ fn dispatch_loop(rx: Receiver<Msg>, trigger: Option<HookKey>, on_event: impl Fn(
             }
             Msg::Raw(raw) => raw,
         };
-        if let Some(event) = state.handle(raw)
-            && catch_unwind(AssertUnwindSafe(|| on_event(event))).is_err()
-        {
-            tracing::error!(?event, "hotkey callback panicked");
+        if let Some(key) = stale_trigger(&state, raw, probe) {
+            tracing::debug!(?key, "trigger key-up was missed; resyncing");
+            emit(state.handle(RawKey::Released(key)));
         }
+        emit(state.handle(raw));
     }
+}
+
+/// The held trigger, if the OS says it is no longer down. Only checked on events that are not
+/// about the trigger itself, so a stale hold ends before the next event is interpreted.
+fn stale_trigger(state: &HookState, raw: RawKey, probe: KeyProbe) -> Option<HookKey> {
+    let key = state.held_trigger()?;
+    let about_trigger =
+        matches!(raw, RawKey::Modifier { key: k, .. } | RawKey::Released(k) if k == key);
+    (!about_trigger && probe(key) == Some(false)).then_some(key)
 }
 
 #[cfg(test)]
@@ -394,9 +447,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
         let t = BoundedThread::spawn("t-dispatch", move || {
-            dispatch_loop(rx, Some(HookKey::RightAlt), move |e| {
-                let _ = out_tx.send(e);
-            })
+            dispatch_loop(
+                rx,
+                Some(HookKey::RightAlt),
+                |_| None,
+                move |e| {
+                    let _ = out_tx.send(e);
+                },
+            )
         })
         .unwrap();
         tx.send(Msg::Raw(modifier(HookKey::RightAlt, true)))
@@ -414,10 +472,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
         let t = BoundedThread::spawn("t-dispatch-panic", move || {
-            dispatch_loop(rx, None, move |e| {
-                let _ = out_tx.send(e);
-                panic!("boom");
-            })
+            dispatch_loop(
+                rx,
+                None,
+                |_| None,
+                move |e| {
+                    let _ = out_tx.send(e);
+                    panic!("boom");
+                },
+            )
         })
         .unwrap();
         tx.send(Msg::Raw(esc(true, false))).unwrap();
@@ -426,6 +489,47 @@ mod tests {
         tx.send(Msg::Stop).unwrap();
         t.join_within(Duration::from_secs(1));
         assert_eq!(out_rx.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn released_hint_ends_hold_but_never_starts_one() {
+        let mut s = HookState::new(Some(HookKey::RightAlt));
+        assert_eq!(run(&mut s, &[RawKey::Released(HookKey::RightAlt)]), vec![]);
+        let ev = run(
+            &mut s,
+            &[
+                modifier(HookKey::RightAlt, true),
+                RawKey::Released(HookKey::LeftAlt),
+                RawKey::Released(HookKey::RightAlt),
+                modifier(HookKey::RightAlt, false),
+            ],
+        );
+        assert_eq!(ev, vec![TriggerDown, TriggerUp]);
+    }
+
+    #[test]
+    fn dispatcher_resyncs_stale_trigger_with_probe() {
+        let (tx, rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let t = BoundedThread::spawn("t-dispatch-probe", move || {
+            dispatch_loop(
+                rx,
+                Some(HookKey::RightCtrl),
+                |_| Some(false),
+                move |e| {
+                    let _ = out_tx.send(e);
+                },
+            )
+        })
+        .unwrap();
+        tx.send(Msg::Raw(modifier(HookKey::RightCtrl, true)))
+            .unwrap();
+        // The key-up was missed; the next unrelated key reveals it.
+        tx.send(Msg::Raw(RawKey::OtherDown)).unwrap();
+        tx.send(Msg::Stop).unwrap();
+        t.join_within(Duration::from_secs(1));
+        let got: Vec<_> = out_rx.try_iter().collect();
+        assert_eq!(got, vec![TriggerDown, TriggerUp]);
     }
 
     #[test]
