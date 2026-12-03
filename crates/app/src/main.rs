@@ -10,12 +10,13 @@ mod hotkeys;
 mod mic;
 mod model;
 mod settings;
+mod sink;
 mod sound;
 mod status;
 mod tray;
 mod window;
 
-use tauri::{Manager, RunEvent};
+use tauri::RunEvent;
 
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -35,9 +36,11 @@ fn run() -> tauri::Result<()> {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
+            commands::validate_language,
             commands::validate_hotkey,
             commands::suspend_hotkeys,
             commands::list_devices,
@@ -53,18 +56,15 @@ fn run() -> tauri::Result<()> {
         .setup(app::setup)
         .build(tauri::generate_context!())?;
 
-    app.run(|handle, event| match event {
-        // Closing the last window must not quit a tray app; Quit from the tray passes a code.
-        RunEvent::ExitRequested {
+    app.run(|_handle, event| {
+        // Closing the last window must not quit a tray app; Quit from the tray stops the
+        // pipeline first (see `app::quit`) and then exits with a code.
+        if let RunEvent::ExitRequested {
             code: None, api, ..
-        } => api.prevent_exit(),
-        RunEvent::Exit => {
-            if let Some(state) = handle.try_state::<app::AppState>() {
-                tracing::info!("shutting down pipeline");
-                state.pipeline.clone().shutdown();
-            }
+        } = event
+        {
+            api.prevent_exit();
         }
-        _ => {}
     });
     Ok(())
 }

@@ -99,7 +99,55 @@ pub trait Vad: Send {
 
 /// Where the final text goes (paste into the focused field, or a test double).
 pub trait TextSink: Send {
+    /// Insert `text`. To let the UI explain a failure, return an error built from
+    /// [`InsertFailed`] (`anyhow::Error::new(InsertFailed(..))`); the pipeline downcasts it
+    /// and reports [`PipelineEvent::InsertFailed`]. Other errors are reported as
+    /// [`InsertFailure::Other`].
     fn insert(&mut self, text: &str) -> anyhow::Result<()>;
+}
+
+/// Why text could not be inserted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum InsertFailure {
+    /// macOS Secure Input is on (a password field), so synthetic keys are blocked.
+    SecureInput,
+    /// The OS permission to post key events (macOS Accessibility) is missing.
+    NoAccessibility,
+    /// Anything else.
+    Other(String),
+}
+
+impl std::fmt::Display for InsertFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SecureInput => f.write_str("secure input is on"),
+            Self::NoAccessibility => f.write_str("accessibility permission is missing"),
+            Self::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// Error type a [`TextSink`] returns to classify a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertFailed(pub InsertFailure);
+
+impl std::fmt::Display for InsertFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cannot insert text: {}", self.0)
+    }
+}
+
+impl std::error::Error for InsertFailed {}
+
+impl InsertFailure {
+    /// Classify a sink error: an [`InsertFailed`] anywhere in the chain, else `Other`.
+    pub fn classify(err: &anyhow::Error) -> Self {
+        match err.downcast_ref::<InsertFailed>() {
+            Some(InsertFailed(f)) => f.clone(),
+            None => Self::Other(format!("{err:#}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +159,19 @@ mod tests {
         let o = SttOpts::default();
         assert_eq!(o.language.as_deref(), Some("en"));
         assert!(o.n_threads.is_none() && o.initial_prompt.is_none() && o.abort.is_none());
+    }
+
+    #[test]
+    fn insert_failure_classification() {
+        let e = anyhow::Error::new(InsertFailed(InsertFailure::SecureInput));
+        assert_eq!(InsertFailure::classify(&e), InsertFailure::SecureInput);
+        let e = anyhow::Error::new(InsertFailed(InsertFailure::NoAccessibility)).context("paste");
+        assert_eq!(InsertFailure::classify(&e), InsertFailure::NoAccessibility);
+        let e = anyhow::anyhow!("boom");
+        assert_eq!(
+            InsertFailure::classify(&e),
+            InsertFailure::Other("boom".into())
+        );
     }
 
     #[test]

@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Settings and onboarding windows: invoke app commands and listen to app events.",
   "windows": ["settings", "onboarding"],
-  "permissions": ["core:event:default", "core:window:allow-close"]
+  "permissions": ["core:event:default"]
 }

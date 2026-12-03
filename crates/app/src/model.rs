@@ -46,15 +46,19 @@ pub fn load_in_background(app: &AppHandle, path: Option<PathBuf>, use_gpu: bool)
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let generation = {
-        let mut g = lock(&state.model_gen);
-        *g += 1;
-        *g
-    };
     let Some(path) = path else {
+        let mut g = lock(&state.model_gen);
+        g.requested += 1;
+        g.handed = g.requested;
         state.pipeline.send(Command::UnloadModel);
+        drop(g);
         state.set_model(ModelStatus::Missing);
         return;
+    };
+    let generation = {
+        let mut g = lock(&state.model_gen);
+        g.requested += 1;
+        g.requested
     };
     state.set_model(ModelStatus::Loading {
         path: path.display().to_string(),
@@ -86,15 +90,17 @@ fn load_and_hand_over(app: &AppHandle, path: &Path, use_gpu: bool, generation: u
     };
     let load_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Hold the generation lock while handing over so a newer load cannot interleave.
-    let current = lock(&state.model_gen);
-    if *current != generation {
+    let mut current = lock(&state.model_gen);
+    if current.requested != generation {
         tracing::info!(path = %path.display(), "discarding superseded model load");
         return;
     }
     match result {
         Ok(engine) => {
             tracing::info!(path = %path.display(), load_ms, "model loaded");
-            // The pipeline emits ModelLoaded, which marks the model Ready.
+            // The pipeline emits ModelLoaded, which marks the model Ready (only while no
+            // newer load is in flight, see `ModelGen`).
+            current.handed = generation;
             state
                 .pipeline
                 .send(Command::SetEngine(Box::new(engine), load_ms));

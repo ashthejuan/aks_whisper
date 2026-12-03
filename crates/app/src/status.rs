@@ -32,12 +32,24 @@ pub struct LastTranscript {
     pub total_ms: u64,
 }
 
+/// A condition that blocks inserting text and stays shown until it clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertProblem {
+    /// macOS Secure Input is on.
+    SecureInput,
+    /// macOS Accessibility permission is missing.
+    NoAccessibility,
+}
+
 /// Which tray icon to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Glyph {
     Idle,
     Recording,
     Busy,
+    /// Dictation cannot work right now (see the status line).
+    Error,
 }
 
 /// Everything that feeds the status line.
@@ -48,7 +60,9 @@ pub struct Status {
     pub mic_error: Option<String>,
     /// Set when the configured hotkey cannot work (bad trigger, hook refused, combo taken).
     pub hotkey_error: Option<String>,
-    /// Short-lived message (secure input, last error, no speech), with its id for expiry.
+    /// Sticky: shown until the condition clears (re-checked by the UI thread).
+    pub insert_problem: Option<InsertProblem>,
+    /// Short-lived message (last error, no speech), with its id for expiry.
     pub notice: Option<(u64, String)>,
     pub last: Option<LastTranscript>,
 }
@@ -60,6 +74,7 @@ impl Default for Status {
             model: ModelStatus::Missing,
             mic_error: None,
             hotkey_error: None,
+            insert_problem: None,
             notice: None,
             last: None,
         }
@@ -74,13 +89,15 @@ pub struct StatusView {
     pub model: ModelStatus,
     pub mic_error: Option<String>,
     pub hotkey_error: Option<String>,
+    pub insert_problem: Option<InsertProblem>,
     pub notice: Option<String>,
     pub last: Option<LastTranscript>,
 }
 
 impl Status {
     /// The one-line summary, most urgent first: an active recording/transcription, then a
-    /// fresh notice, then anything that stops dictation from working, then "Ready".
+    /// sticky insert problem, then a fresh notice, then anything that stops dictation from
+    /// working, then "Ready".
     pub fn line(&self) -> String {
         let line = match &self.pipeline {
             PipelineState::Recording => "Recording…".to_string(),
@@ -92,6 +109,15 @@ impl Status {
     }
 
     fn idle_line(&self) -> String {
+        match self.insert_problem {
+            Some(InsertProblem::SecureInput) => {
+                return "Secure input on — dictation paused".into();
+            }
+            Some(InsertProblem::NoAccessibility) => {
+                return "Accessibility needed — open Permissions…".into();
+            }
+            None => {}
+        }
         if let Some((_, n)) = &self.notice {
             return n.clone();
         }
@@ -110,11 +136,23 @@ impl Status {
         "Ready".into()
     }
 
-    /// Tray icon for the current pipeline state.
+    /// Whether something stops dictation from working until the user acts.
+    pub fn blocked(&self) -> bool {
+        self.insert_problem.is_some()
+            || matches!(
+                self.model,
+                ModelStatus::Missing | ModelStatus::Failed { .. }
+            )
+            || self.hotkey_error.is_some()
+            || self.mic_error.is_some()
+    }
+
+    /// Tray icon for the current state.
     pub fn glyph(&self) -> Glyph {
         match self.pipeline {
             PipelineState::Recording => Glyph::Recording,
             PipelineState::Transcribing | PipelineState::Inserting => Glyph::Busy,
+            _ if self.blocked() => Glyph::Error,
             _ => Glyph::Idle,
         }
     }
@@ -127,6 +165,7 @@ impl Status {
             model: self.model.clone(),
             mic_error: self.mic_error.clone(),
             hotkey_error: self.hotkey_error.clone(),
+            insert_problem: self.insert_problem,
             notice: self.notice.as_ref().map(|(_, n)| n.clone()),
             last: self.last,
         }
@@ -173,15 +212,23 @@ mod tests {
         assert!(s.line().starts_with("Hotkey unavailable"));
         s.model = ModelStatus::Loading { path: "x".into() };
         assert_eq!(s.line(), "Loading model…");
-        s.notice = Some((1, "Secure input is on".into()));
-        assert_eq!(s.line(), "Secure input is on");
+        s.notice = Some((1, "No speech detected".into()));
+        assert_eq!(s.line(), "No speech detected");
+        s.insert_problem = Some(InsertProblem::NoAccessibility);
+        assert_eq!(s.line(), "Accessibility needed — open Permissions…");
+        assert_eq!(s.glyph(), Glyph::Error);
         s.pipeline = PipelineState::Recording;
         assert_eq!(s.line(), "Recording…");
         assert_eq!(s.glyph(), Glyph::Recording);
         s.pipeline = PipelineState::Inserting;
         assert_eq!(s.glyph(), Glyph::Busy);
-        s.pipeline = PipelineState::Error("x".into());
-        assert_eq!(s.glyph(), Glyph::Idle);
+        s.pipeline = PipelineState::Idle;
+        assert_eq!(s.glyph(), Glyph::Error);
+        let mut r = ready();
+        assert_eq!(r.glyph(), Glyph::Idle);
+        r.insert_problem = Some(InsertProblem::SecureInput);
+        assert_eq!(r.line(), "Secure input on — dictation paused");
+        assert_eq!(Status::default().glyph(), Glyph::Error, "no model");
     }
 
     #[test]

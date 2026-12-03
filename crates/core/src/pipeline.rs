@@ -10,7 +10,9 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use crate::cleanup::clean_transcript;
-use crate::{AbortFlag, AudioSource, SAMPLE_RATE, SttEngine, SttOpts, TextSink, Vad};
+use crate::{
+    AbortFlag, AudioSource, InsertFailure, SAMPLE_RATE, SttEngine, SttOpts, TextSink, Vad,
+};
 
 /// Pipeline state as shown to the UI. `Cancelled` and `Error` are transient: they are
 /// emitted and immediately followed by `Idle`.
@@ -36,7 +38,8 @@ pub enum Command {
     Stop,
     /// Start when idle, stop when recording.
     Toggle,
-    /// Discard the current recording / transcription.
+    /// Discard the current recording / transcription. A no-op when idle, so it is safe to send
+    /// without checking the (possibly stale) state first.
     Cancel,
     /// Load (or replace) the STT engine on the worker thread; it stays warm afterwards.
     /// This blocks the worker for the duration of the load (deferred while recording); prefer
@@ -45,7 +48,7 @@ pub enum Command {
     /// Hand over an already-loaded engine and the milliseconds the load took. Emits
     /// `ModelLoaded`. Deferred while recording.
     SetEngine(Box<dyn SttEngine>, u64),
-    /// Drop the loaded engine.
+    /// Drop the loaded engine. Deferred while recording, in order with engine swaps.
     UnloadModel,
     /// Swap the audio source (e.g. after a device change). Deferred while recording.
     ReplaceAudio(Box<dyn AudioSource>),
@@ -100,6 +103,12 @@ pub enum PipelineEvent {
     },
     ModelError {
         message: String,
+    },
+    /// The transcript could not be inserted; `text` is kept so the UI can offer it. The state
+    /// then returns to `Idle` (no `Error` state is emitted for this).
+    InsertFailed {
+        reason: InsertFailure,
+        text: String,
     },
 }
 
@@ -184,7 +193,8 @@ impl PipelineHandle {
         self.send(Command::Toggle);
     }
 
-    /// Cancel immediately: aborts a running transcription and discards a recording.
+    /// Cancel immediately: aborts a running transcription and discards a recording. A no-op
+    /// when idle.
     pub fn cancel(&self) {
         self.abort.abort();
         self.send(Command::Cancel);
@@ -229,6 +239,7 @@ struct Worker {
 /// What a finished stop-handling produced.
 enum Outcome {
     Inserted,
+    InsertFailed,
     NoSpeech,
     Cancelled,
 }
@@ -292,7 +303,6 @@ impl Worker {
                 }
             }
             Command::Cancel => self.on_cancel(),
-            Command::UnloadModel => self.engine = None,
             Command::SetOptions(o) => self.opts = o,
             Command::Shutdown => return false,
             swap => {
@@ -306,11 +316,12 @@ impl Worker {
         true
     }
 
-    /// Apply a LoadModel / SetEngine / ReplaceAudio / ReplaceSink command.
+    /// Apply a LoadModel / SetEngine / UnloadModel / ReplaceAudio / ReplaceSink command.
     fn apply_swap(&mut self, cmd: Command) {
         match cmd {
             Command::LoadModel(loader) => self.load_model(loader),
             Command::SetEngine(e, load_ms) => self.set_engine(e, load_ms),
+            Command::UnloadModel => self.engine = None,
             Command::ReplaceAudio(a) => self.audio = a,
             Command::ReplaceSink(s) => self.sink = s,
             _ => {}
@@ -399,7 +410,7 @@ impl Worker {
             return;
         }
         match self.process(since) {
-            Ok(Outcome::Inserted) => {}
+            Ok(Outcome::Inserted | Outcome::InsertFailed) => {}
             Ok(Outcome::NoSpeech) => self.emit(PipelineEvent::NoSpeech),
             Ok(Outcome::Cancelled) => self.set_state(PipelineState::Cancelled),
             Err(_) if self.abort.is_aborted() => {
@@ -448,7 +459,13 @@ impl Worker {
         }
         self.set_state(PipelineState::Inserting);
         // Not cancellable once started: a paste in flight cannot be recalled.
-        self.sink.insert(&text)?;
+        if let Err(e) = self.sink.insert(&text) {
+            self.emit(PipelineEvent::InsertFailed {
+                reason: InsertFailure::classify(&e),
+                text: text.trim_end().to_string(),
+            });
+            return Ok(Outcome::InsertFailed);
+        }
         self.emit(PipelineEvent::Transcript {
             text: text.trim_end().to_string(),
             audio_ms: speech.len() as u64 * 1000 / u64::from(SAMPLE_RATE),
@@ -877,6 +894,74 @@ mod tests {
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
         assert_eq!(lock(&new_audio).clone(), ["start", "stop"]);
         assert_eq!(lock(&new_sink).clone(), ["a"]);
+        f.h.shutdown();
+    }
+
+    struct FailSink(Option<crate::InsertFailed>);
+    impl TextSink for FailSink {
+        fn insert(&mut self, _: &str) -> Result<()> {
+            match self.0.clone() {
+                Some(f) => Err(anyhow::Error::new(f)),
+                None => Err(anyhow!("clipboard busy")),
+            }
+        }
+    }
+
+    #[test]
+    fn insert_failure_is_typed_and_keeps_text() {
+        use crate::{InsertFailed, InsertFailure};
+        let f = fixture();
+        f.load(text_engine("keep me"));
+        f.h.send(Command::ReplaceSink(Box::new(FailSink(Some(
+            InsertFailed(InsertFailure::NoAccessibility),
+        )))));
+        f.h.start();
+        f.h.stop();
+        let e = f.wait(|e| matches!(e, PipelineEvent::InsertFailed { .. }));
+        assert_eq!(
+            e,
+            PipelineEvent::InsertFailed {
+                reason: InsertFailure::NoAccessibility,
+                text: "keep me".into()
+            }
+        );
+        f.wait_state(PipelineState::Idle);
+        f.h.send(Command::ReplaceSink(Box::new(FailSink(None))));
+        f.h.start();
+        f.h.stop();
+        let e = f.wait(|e| matches!(e, PipelineEvent::InsertFailed { .. }));
+        assert!(matches!(
+            e,
+            PipelineEvent::InsertFailed { reason: InsertFailure::Other(ref m), .. } if m == "clipboard busy"
+        ));
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn cancel_when_idle_is_a_noop() {
+        let f = fixture();
+        f.load(text_engine("still works"));
+        f.h.cancel();
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.sink_log(), ["still works"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn unload_deferred_while_recording() {
+        let f = fixture();
+        f.load(text_engine("kept"));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.send(Command::UnloadModel);
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        f.wait_state(PipelineState::Idle);
+        f.h.start();
+        f.h.stop();
+        f.wait_state(PipelineState::Error("no speech model loaded".into()));
         f.h.shutdown();
     }
 

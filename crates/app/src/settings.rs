@@ -2,6 +2,7 @@
 //!
 //! Everything here is pure so it can be unit-tested; `app.rs` performs the side effects.
 
+use std::path::Path;
 use std::time::Duration;
 
 use aks_audio::MicConfig;
@@ -46,9 +47,75 @@ pub fn diff(old: &Config, new: &Config) -> Changes {
     }
 }
 
+/// Language codes whisper.cpp understands (`g_lang` in whisper.cpp), plus `auto`.
+const WHISPER_LANGUAGES: [&str; 100] = [
+    "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv", "it",
+    "id", "hi", "fi", "vi", "he", "uk", "el", "ms", "cs", "ro", "da", "hu", "ta", "no", "th", "ur",
+    "hr", "bg", "lt", "la", "mi", "ml", "cy", "sk", "te", "fa", "lv", "bn", "sr", "az", "sl", "kn",
+    "et", "mk", "br", "eu", "is", "hy", "ne", "mn", "bs", "kk", "sq", "sw", "gl", "mr", "pa", "si",
+    "km", "sn", "yo", "so", "af", "oc", "ka", "be", "tg", "sd", "gu", "am", "yi", "lo", "uz", "fo",
+    "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln",
+    "ha", "ba", "jw", "su", "yue",
+];
+
+/// Language used when the field is left empty (matches the settings placeholder).
+pub const DEFAULT_LANGUAGE: &str = "en";
+
+/// Normalise a language field: trimmed, lower-case, empty means [`DEFAULT_LANGUAGE`].
+pub fn normalize_language(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        DEFAULT_LANGUAGE.to_string()
+    } else {
+        s
+    }
+}
+
+/// Check a language code against whisper's list (`auto` is allowed).
+pub fn validate_language(s: &str) -> Result<(), String> {
+    let s = normalize_language(s);
+    if s == "auto" || WHISPER_LANGUAGES.contains(&s.as_str()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{s:?} is not a language code Whisper knows (try en, de, fr… or auto)"
+        ))
+    }
+}
+
+/// The config with only the fields the settings window edits taken from `incoming`; the
+/// rest (onboarding flag, initial prompt, pre-roll, type-apps list) stay as they are in
+/// `current`, so a window holding a stale copy cannot reset them.
+pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
+    let mut out = current.clone();
+    out.stt.model_path = incoming.stt.model_path.clone();
+    out.stt.use_gpu = incoming.stt.use_gpu;
+    out.stt.language = normalize_language(&incoming.stt.language);
+    out.hotkey = incoming.hotkey.clone();
+    out.audio.device = incoming.audio.device.clone();
+    out.audio.keep_mic_open = incoming.audio.keep_mic_open;
+    out.pipeline.min_duration_ms = incoming.pipeline.min_duration_ms;
+    out.insertion.method = incoming.insertion.method;
+    out.insertion.restore_delay_ms = incoming.insertion.restore_delay_ms;
+    out.insertion.trailing_space = incoming.insertion.trailing_space;
+    out.ui.sound_cues = incoming.ui.sound_cues;
+    out
+}
+
+/// The config as the app uses it: with the in-memory dev-default model filled in when none
+/// is configured. The dev default is never written to disk unless the user saves settings.
+pub fn effective(cfg: &Config, dev_model: Option<&Path>) -> Config {
+    let mut out = cfg.clone();
+    if out.stt.model_path.is_none() {
+        out.stt.model_path = dev_model.map(Path::to_path_buf);
+    }
+    out
+}
+
 /// Reject configs the app cannot apply. Messages are shown next to the Save button.
 pub fn validate(cfg: &Config) -> Result<(), String> {
     hotkeys::validate_trigger(&cfg.hotkey.trigger).map_err(|e| format!("Hotkey: {e}"))?;
+    validate_language(&cfg.stt.language).map_err(|e| format!("Language: {e}"))?;
     if cfg.insertion.restore_delay_ms > MAX_RESTORE_DELAY_MS {
         return Err(format!(
             "Clipboard restore delay must be at most {MAX_RESTORE_DELAY_MS} ms"
@@ -205,6 +272,56 @@ mod tests {
         assert!(validate(&c).is_ok());
         c.insertion.restore_delay_ms = 60_000;
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn merge_keeps_fields_the_window_does_not_own() {
+        let mut current = Config::default();
+        current.ui.onboarding_done = true;
+        current.stt.initial_prompt = "Kubernetes".into();
+        current.insertion.type_apps = vec!["com.x".into()];
+        current.audio.preroll_ms = 500;
+        let mut stale = Config::default();
+        stale.hotkey.trigger = "RightCtrl".into();
+        stale.stt.language = "  ".into();
+        stale.ui.sound_cues = true;
+        let m = merge_owned(&current, &stale);
+        assert!(m.ui.onboarding_done);
+        assert_eq!(m.stt.initial_prompt, "Kubernetes");
+        assert_eq!(m.insertion.type_apps, ["com.x"]);
+        assert_eq!(m.audio.preroll_ms, 500);
+        assert_eq!(m.hotkey.trigger, "RightCtrl");
+        assert_eq!(m.stt.language, "en", "empty language means en");
+        assert!(m.ui.sound_cues);
+    }
+
+    #[test]
+    fn languages() {
+        for ok in ["en", "DE", " auto ", "", "yue", "haw"] {
+            assert!(validate_language(ok).is_ok(), "{ok}");
+        }
+        for bad in ["english", "xx", "en-US"] {
+            assert!(validate_language(bad).is_err(), "{bad}");
+        }
+        let mut c = Config::default();
+        c.stt.language = "klingon".into();
+        assert!(validate(&c).unwrap_err().starts_with("Language:"));
+    }
+
+    #[test]
+    fn effective_fills_only_a_missing_model() {
+        let dev = Path::new("/dev/model.bin");
+        let mut c = Config::default();
+        assert_eq!(
+            effective(&c, Some(dev)).stt.model_path.as_deref(),
+            Some(dev)
+        );
+        c.stt.model_path = Some("/mine.bin".into());
+        assert_eq!(
+            effective(&c, Some(dev)).stt.model_path.as_deref(),
+            Some(Path::new("/mine.bin"))
+        );
+        assert!(effective(&Config::default(), None).stt.model_path.is_none());
     }
 
     #[test]

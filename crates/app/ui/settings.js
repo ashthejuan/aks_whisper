@@ -7,6 +7,9 @@
   let saved = null; // last saved config (full object, unknown fields preserved)
   let hotkeyValid = true;
   let hotkeyCheckSeq = 0;
+  let languageValid = true;
+  let languageCheckSeq = 0;
+  let saving = false; // Save stays disabled until the in-flight save returns
 
   const els = {
     modelPath: $("model-path"),
@@ -54,7 +57,8 @@
     const cfg = structuredClone(saved);
     const path = els.modelPath.value.trim();
     cfg.stt.model_path = path === "" ? null : path;
-    cfg.stt.language = els.language.value.trim() || "auto";
+    // Empty means English, matching the placeholder (Rust normalises the same way).
+    cfg.stt.language = els.language.value.trim().toLowerCase() || "en";
     cfg.stt.use_gpu = els.useGpu.checked;
     cfg.hotkey.trigger = els.hotkey.value.trim();
     cfg.hotkey.mode = radio("mode") || "push_to_talk";
@@ -101,6 +105,23 @@
     updateSave();
   }
 
+  async function checkLanguage() {
+    const seq = ++languageCheckSeq;
+    try {
+      await invoke("validate_language", { language: els.language.value });
+      if (seq !== languageCheckSeq) return;
+      languageValid = true;
+      els.language.setAttribute("aria-invalid", "false");
+      setMsg($("language-msg"), "", "");
+    } catch (err) {
+      if (seq !== languageCheckSeq) return;
+      languageValid = false;
+      els.language.setAttribute("aria-invalid", "true");
+      setMsg($("language-msg"), String(err), "error");
+    }
+    updateSave();
+  }
+
   function numbersValid() {
     const a = checkNumber(els.minDuration, $("min-duration-msg"), 5000);
     const b = checkNumber(els.restoreDelay, $("restore-delay-msg"), 5000);
@@ -108,8 +129,8 @@
   }
 
   function updateSave() {
-    const valid = hotkeyValid && numbersValid();
-    els.save.disabled = !(valid && isDirty());
+    const valid = hotkeyValid && languageValid && numbersValid();
+    els.save.disabled = saving || !(valid && isDirty());
   }
 
   // ---------- devices ----------
@@ -196,8 +217,11 @@
 
   let capture = null;
 
+  /** Max gap between the synthetic ControlLeft and AltRight that make up AltGr (ms). */
+  const ALTGR_GAP_MS = 50;
+
   function startCapture() {
-    capture = { held: new Set(), onlyModifier: null };
+    capture = { held: new Set(), onlyModifier: null, ctrlDownAt: 0, altGr: false };
     const btn = $("record");
     btn.setAttribute("aria-pressed", "true");
     btn.textContent = "Press keys…";
@@ -231,6 +255,19 @@
     e.stopPropagation();
     if (e.repeat || !capture) return;
     if (MODIFIER_NAMES[e.code]) {
+      // AltGr (Windows/Linux layouts): ControlLeft immediately followed by AltRight.
+      if (
+        e.code === "AltRight" &&
+        capture.held.size === 1 &&
+        capture.held.has("ControlLeft") &&
+        e.timeStamp - capture.ctrlDownAt < ALTGR_GAP_MS
+      ) {
+        capture.held = new Set(["AltRight"]);
+        capture.onlyModifier = "AltRight";
+        capture.altGr = true;
+        return;
+      }
+      if (e.code === "ControlLeft") capture.ctrlDownAt = e.timeStamp;
       capture.onlyModifier = capture.held.size === 0 ? e.code : null;
       capture.held.add(e.code);
       return;
@@ -257,6 +294,8 @@
     e.preventDefault();
     e.stopPropagation();
     if (!capture) return;
+    // The synthetic ControlLeft of AltGr is not part of the shortcut.
+    if (capture.altGr && e.code === "ControlLeft") return;
     const wasOnly = capture.onlyModifier === e.code && capture.held.size === 1;
     capture.held.delete(e.code);
     if (wasOnly) finishCapture(MODIFIER_NAMES[e.code]);
@@ -266,8 +305,9 @@
 
   async function save(e) {
     e.preventDefault();
-    if (els.save.disabled) return;
+    if (els.save.disabled || saving) return;
     const cfg = collect();
+    saving = true;
     els.save.disabled = true;
     setMsg(els.saveMsg, "Saving…", "");
     try {
@@ -277,6 +317,8 @@
       else setMsg(els.saveMsg, "Saved", "");
     } catch (err) {
       setMsg(els.saveMsg, String(err), "error");
+    } finally {
+      saving = false;
     }
     updateSave();
   }
@@ -308,12 +350,14 @@
     fill(cfg);
     renderStatus(status);
     await checkHotkey();
+    await checkLanguage();
     if (isMac) $("permissions-field").hidden = false;
 
     $("form").addEventListener("submit", save);
     $("form").addEventListener("input", onEdit);
     $("form").addEventListener("change", onEdit);
     els.hotkey.addEventListener("input", checkHotkey);
+    els.language.addEventListener("input", checkLanguage);
     document.querySelectorAll('input[name="mode"]').forEach((r) =>
       r.addEventListener("change", checkHotkey),
     );

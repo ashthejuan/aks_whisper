@@ -14,6 +14,7 @@ use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::app::{UiMsg, UiSender, lock};
+use crate::status::InsertProblem;
 
 /// What a key event asks the pipeline to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +50,8 @@ impl HookMapper {
     pub fn on_hook(&mut self, ev: HookEvent, idle: bool) -> Option<Action> {
         use HookEvent::*;
         match (self.mode, ev) {
-            (_, Escape) => (!idle).then_some(Action::Cancel),
+            // Cancel is a no-op in the pipeline when idle, so no (stale) state check here.
+            (_, Escape) => Some(Action::Cancel),
             (HotkeyMode::PushToTalk, TriggerDown) => Some(Action::Start),
             (HotkeyMode::PushToTalk, TriggerUp) => Some(Action::Stop),
             // The trigger was part of a shortcut the user is typing, not dictation.
@@ -187,9 +189,7 @@ impl HotkeyCtx {
     }
 
     fn on_escape(&self) {
-        if !self.idle() {
-            self.pipeline.cancel();
-        }
+        self.pipeline.cancel();
     }
 
     fn dispatch(&self, action: Option<Action>, idle: bool) {
@@ -198,9 +198,9 @@ impl HotkeyCtx {
             return;
         }
         if starts_recording(action, idle) && aks_platform::permissions::secure_input_enabled() {
-            let _ = self.ui.send(UiMsg::Notice(
-                "Secure input is on (password field?) — dictation paused".into(),
-            ));
+            let _ = self
+                .ui
+                .send(UiMsg::InsertProblem(InsertProblem::SecureInput));
             return;
         }
         match action {
@@ -248,12 +248,19 @@ impl Hotkeys {
         self.hook_key.is_some()
     }
 
-    /// (Re-)register the trigger and mode. Returns the problem to show in the status line,
-    /// if the hotkey cannot work.
-    pub fn apply(&mut self, cfg: &HotkeyConfig) -> Result<(), String> {
+    /// First half of applying a hotkey config (call under the lock): set the mode, drop the
+    /// old combo, point a running hook at the new trigger. Returns the combo to register.
+    pub fn prepare(&mut self, cfg: &HotkeyConfig) -> Result<Option<Shortcut>, String> {
         lock(&self.ctx.mapper).set_mode(cfg.mode);
         self.unregister_combo();
-        let trigger = validate_trigger(&cfg.trigger)?;
+        let trigger = match validate_trigger(&cfg.trigger) {
+            Ok(t) => t,
+            Err(e) => {
+                self.hook_key = None;
+                self.retarget_hook();
+                return Err(e);
+            }
+        };
         let combo = match trigger {
             Trigger::Modifier(k) => {
                 self.hook_key = Some(hook_key(k));
@@ -264,38 +271,37 @@ impl Hotkeys {
                 Some(Shortcut::from_str(&c).map_err(|e| format!("{e}"))?)
             }
         };
-        let hook = self.ensure_hook();
-        if let Some(shortcut) = combo {
-            self.register_combo(shortcut)?;
-            if let Err(e) = hook {
-                tracing::info!("key hook unavailable ({e}); Escape uses the fallback shortcut");
-            }
-            return Ok(());
-        }
-        hook
+        self.retarget_hook();
+        Ok(combo)
     }
 
-    /// Start the hook if it is not running, or point it at the current trigger.
-    pub fn ensure_hook(&mut self) -> Result<(), String> {
+    fn retarget_hook(&self) {
         if let Some(h) = &self.hook {
             h.set_trigger(self.hook_key);
-            return Ok(());
-        }
-        let ctx = Arc::clone(&self.ctx);
-        match KeyHook::start(self.hook_key, move |ev| ctx.on_hook(ev)) {
-            Ok(h) => {
-                tracing::info!(trigger = ?self.hook_key, "key hook started");
-                self.hook = Some(h);
-                Ok(())
-            }
-            Err(e) => {
-                tracing::warn!("key hook failed to start: {e:#}");
-                Err(hook_error_message(&e))
-            }
         }
     }
 
-    fn register_combo(&mut self, shortcut: Shortcut) -> Result<(), String> {
+    /// What is needed to start the hook outside the lock, or `None` if it already runs.
+    pub fn hook_request(&self) -> Option<HookRequest> {
+        self.hook.is_none().then(|| HookRequest {
+            key: self.hook_key,
+            ctx: Arc::clone(&self.ctx),
+        })
+    }
+
+    /// Install a hook started with [`HookRequest::start`]. If another one won the race, the
+    /// new one is returned so the caller can drop it outside the lock.
+    pub fn install_hook(&mut self, hook: KeyHook) -> Option<KeyHook> {
+        if self.hook.is_some() {
+            return Some(hook);
+        }
+        hook.set_trigger(self.hook_key);
+        self.hook = Some(hook);
+        None
+    }
+
+    /// Register the combo trigger (waits for the main thread).
+    pub fn register_combo(&mut self, shortcut: Shortcut) -> Result<(), String> {
         let ctx = Arc::clone(&self.ctx);
         self.app
             .global_shortcut()
@@ -345,6 +351,29 @@ impl Hotkeys {
     }
 }
 
+/// Everything needed to start the key hook without holding the [`Hotkeys`] lock.
+pub struct HookRequest {
+    key: Option<HookKey>,
+    ctx: Arc<HotkeyCtx>,
+}
+
+impl HookRequest {
+    /// Install the OS hook (may take a moment; joins threads on failure).
+    pub fn start(self) -> Result<KeyHook, String> {
+        let ctx = self.ctx;
+        match KeyHook::start(self.key, move |ev| ctx.on_hook(ev)) {
+            Ok(h) => {
+                tracing::info!(trigger = ?self.key, "key hook started");
+                Ok(h)
+            }
+            Err(e) => {
+                tracing::warn!("key hook failed to start: {e:#}");
+                Err(hook_error_message(&e))
+            }
+        }
+    }
+}
+
 /// Short, actionable text for a hook that failed to start.
 fn hook_error_message(e: &anyhow::Error) -> String {
     if cfg!(target_os = "macos") {
@@ -365,7 +394,8 @@ mod tests {
         assert_eq!(m.on_hook(TriggerDown, true), Some(Action::Start));
         assert_eq!(m.on_hook(TriggerUp, false), Some(Action::Stop));
         assert_eq!(m.on_hook(OtherKeyWhileHeld, false), Some(Action::Cancel));
-        assert_eq!(m.on_hook(Escape, true), None, "Escape is ignored when idle");
+        // Escape always maps to Cancel; the pipeline ignores it when idle.
+        assert_eq!(m.on_hook(Escape, true), Some(Action::Cancel));
         assert_eq!(m.on_hook(Escape, false), Some(Action::Cancel));
         assert_eq!(m.on_shortcut(true), Some(Action::Start));
         assert_eq!(m.on_shortcut(false), Some(Action::Stop));
@@ -416,10 +446,12 @@ mod tests {
         assert!(validate_trigger("Alt+F13").is_ok());
         assert!(validate_trigger("RightCtrl").is_ok());
         assert!(validate_trigger("Ctrl").is_err());
-        // Valid core syntax that the shortcut plugin does not understand.
-        let e = validate_trigger("Meta+K").unwrap_err();
+        // Core and the shortcut plugin agree on modifier words: `Meta` is rejected by both.
+        assert!(validate_trigger("Meta+K").is_err());
+        assert!(validate_trigger("CommandOrCtrl+K").is_ok());
+        // Valid core syntax with a key the shortcut plugin does not know.
+        let e = validate_trigger("Ctrl+Nope").unwrap_err();
         assert!(e.contains("not a valid shortcut"), "{e}");
-        assert!(validate_trigger("Ctrl+Nope").is_err());
         assert_eq!(validate_trigger("Fn").is_ok(), cfg!(target_os = "macos"));
     }
 

@@ -76,17 +76,19 @@ impl Trigger {
     }
 }
 
-const COMBO_MODIFIERS: [&str; 11] = [
+/// Exactly the modifier words `tauri-plugin-global-shortcut` (global-hotkey) accepts.
+const COMBO_MODIFIERS: [&str; 12] = [
     "ctrl",
     "control",
     "cmd",
     "command",
     "super",
-    "meta",
     "alt",
     "option",
     "shift",
     "cmdorctrl",
+    "cmdorcontrol",
+    "commandorctrl",
     "commandorcontrol",
 ];
 
@@ -170,6 +172,9 @@ mod tests {
         assert!(Trigger::parse("F24").is_ok());
         assert!(Trigger::parse("F25").is_err());
         assert!(Trigger::parse("CmdOrCtrl+Space").is_ok());
+        assert!(Trigger::parse("CommandOrCtrl+Space").is_ok());
+        // `Meta` is not a combo modifier for the shortcut plugin.
+        assert!(Trigger::parse("Meta+K").is_err());
         assert!(Trigger::parse("Space+A").is_err());
         for bare in ["Option", "Cmd", "Shift", "Ctrl"] {
             let e = Trigger::parse(bare).unwrap_err().to_string();

@@ -12,8 +12,11 @@
     not_applicable: ["Not needed", ""],
   };
 
-  function renderRow(li, state, os) {
-    const [text, cls] = CHIP[state] || ["Unknown", ""];
+  function renderRow(li, state, os, optional) {
+    let [text, cls] = CHIP[state] || ["Unknown", ""];
+    if (optional && (state === "denied" || state === "not_determined")) {
+      [text, cls] = ["Optional", ""];
+    }
     const chip = li.querySelector("[data-chip]");
     chip.textContent = text;
     chip.className = "chip " + cls;
@@ -29,16 +32,27 @@
     const mac = p.os === "macos";
     document.querySelectorAll("[data-mac-only]").forEach((el) => (el.hidden = !mac));
     document.querySelectorAll("[data-windows-only]").forEach((el) => (el.hidden = p.os !== "windows"));
-    document.querySelectorAll(".perm").forEach((li) => renderRow(li, p[li.dataset.perm], p.os));
+    // Input Monitoring is only required for a single-modifier hotkey; with a combination
+    // it only adds Escape-to-cancel.
+    document.querySelectorAll(".perm").forEach((li) =>
+      renderRow(li, p[li.dataset.perm], p.os, li.dataset.perm === "input_monitoring" && !p.needs_hook),
+    );
     $("secure-chip").hidden = !p.secure_input;
 
-    const hookOk = p.hook_running;
-    $("hook-dot").className = "dot " + (hookOk ? "is-ready" : "is-problem");
-    $("hook-text").textContent = hookOk
-      ? "Hotkey is listening."
-      : mac
-        ? "Hotkey needs Input Monitoring."
-        : "Hotkey is not available.";
+    let dot, text;
+    if (p.hook_running) {
+      [dot, text] = ["is-ready", "Hotkey is listening."];
+    } else if (!p.needs_hook) {
+      [dot, text] = ["is-ready", mac
+        ? "Shortcut ready. Input Monitoring is optional."
+        : "Your shortcut works."];
+    } else {
+      [dot, text] = ["is-problem", mac
+        ? "Your hotkey needs Input Monitoring."
+        : "The hotkey could not start."];
+    }
+    $("hook-dot").className = "dot " + dot;
+    $("hook-text").textContent = text;
   }
 
   async function refresh() {

@@ -10,11 +10,14 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::{self, AppState, lock};
-use crate::hotkeys;
 use crate::status::StatusView;
 use crate::window;
+use crate::{hotkeys, settings};
 
 type CmdResult<T> = Result<T, String>;
+
+/// Longest we wait for the file picker to report a choice.
+const PICKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Result of a settings save.
 #[derive(Debug, Serialize)]
@@ -42,6 +45,8 @@ pub struct Permissions {
     pub secure_input: bool,
     /// Whether the low-level key hook is running.
     pub hook_running: bool,
+    /// Whether the trigger is a single modifier, so the hook (Input Monitoring) is required.
+    pub needs_hook: bool,
 }
 
 /// Validated hotkey with a plain-language description.
@@ -70,15 +75,25 @@ fn parse_permission(name: &str) -> CmdResult<Permission> {
     }
 }
 
+/// The config as the app uses it (including the in-memory dev-default model, if any).
 #[tauri::command]
 pub async fn get_config(state: State<'_, AppState>) -> CmdResult<Config> {
-    Ok(lock(&state.config).clone())
+    Ok(state.effective_config())
+}
+
+/// Save and apply settings. Runs on a blocking worker: applying waits for the main thread
+/// (shortcut registration) and opens devices.
+#[tauri::command]
+pub async fn save_config(app: AppHandle, config: Config) -> CmdResult<SaveResult> {
+    let warnings = tauri::async_runtime::spawn_blocking(move || app::apply_config(&app, &config))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(SaveResult { warnings })
 }
 
 #[tauri::command]
-pub async fn save_config(app: AppHandle, config: Config) -> CmdResult<SaveResult> {
-    let warnings = app::apply_config(&app, config)?;
-    Ok(SaveResult { warnings })
+pub async fn validate_language(language: String) -> CmdResult<()> {
+    settings::validate_language(&language)
 }
 
 #[tauri::command]
@@ -123,6 +138,7 @@ pub async fn permission_status(state: State<'_, AppState>) -> CmdResult<Permissi
         input_monitoring: p.input_monitoring,
         secure_input: permissions::secure_input_enabled(),
         hook_running: lock(&state.hotkeys).hook_running(),
+        needs_hook: state.trigger_is_modifier(),
     })
 }
 
@@ -152,9 +168,13 @@ pub async fn pick_model_file(app: AppHandle) -> CmdResult<Option<String>> {
     dialog.pick_file(move |path| {
         let _ = tx.send(path);
     });
-    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
-        .await
-        .map_err(|e| e.to_string())?;
+    // The callback always runs (with `None` on cancel) or is dropped, which closes the
+    // channel; the timeout only guards against a dialog that never reports back.
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(PICKER_TIMEOUT).ok().flatten()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(picked
         .and_then(|p| p.into_path().ok())
         .map(|p| p.display().to_string()))

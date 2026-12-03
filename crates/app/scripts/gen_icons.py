@@ -68,6 +68,13 @@ def glyph_mic(x, y):
     return min(body, arc, stem, base)
 
 
+def glyph_mic_off(x, y):
+    """The mic with a diagonal slash (dictation unavailable)."""
+    slash = sd_segment(x, y, 0.2, 0.14, 0.8, 0.86, STROKE / 2 + 0.003)
+    gap = sd_segment(x, y, 0.2, 0.14, 0.8, 0.86, STROKE / 2 + 0.05)
+    return min(max(glyph_mic(x, y), -gap), slash)
+
+
 def glyph_dot(x, y):
     return sd_circle(x, y, 0.5, 0.5, 0.27)
 
@@ -174,7 +181,7 @@ def main():
 
     # Tray icons. macOS: black glyph on transparent, used as a template image.
     # Windows: white glyph on a dark tile so it reads on light and dark taskbars.
-    for state, glyph in (("idle", glyph_mic), ("recording", glyph_dot), ("busy", glyph_dots)):
+    for state, glyph in (("idle", glyph_mic), ("recording", glyph_dot), ("busy", glyph_dots), ("error", glyph_mic_off)):
         write(f"tray-{state}.png", png_bytes(64, render(64, [(scaled(glyph, 1.1), BLACK)])))
         write(f"tray-{state}-win.png", png_bytes(32, render(32, app_icon_layers(glyph, 0.02, 0.7))))
 

@@ -29,8 +29,8 @@
   :root {
     --canvas: #0a0a0a;
     --ink: #ffffff;
-    --ink-2: rgb(255 255 255 / 64%);
-    --ink-3: rgb(255 255 255 / 50%);
+    --ink-2: rgb(255 255 255 / 56%);
+    --ink-3: rgb(255 255 255 / 46%);
     --border: rgb(255 255 255 / 11%);
     --border-strong: rgb(255 255 255 / 20%);
     --hover: rgb(255 255 255 / 9%);
@@ -123,6 +123,18 @@ h2 {
   margin-bottom: 6px;
   font-size: 13px;
   font-weight: 500;
+}
+
+.hint,
+.msg,
+.perm-desc,
+.note,
+.status-text,
+.save-msg {
+  /* Hints and errors can be copied (e.g. a model error message). */
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
 }
 
 .hint {
@@ -234,8 +246,15 @@ button:active:not(:disabled) {
   background: var(--pressed);
 }
 
+/* Disabled: quieter alpha ink and fill, never `opacity` (which fades contrast unevenly). */
 button:disabled {
-  opacity: 0.45;
+  background: var(--hover);
+  color: var(--ink-3);
+}
+
+button.primary:disabled {
+  background: var(--pressed);
+  color: var(--ink-3);
 }
 
 button.primary {

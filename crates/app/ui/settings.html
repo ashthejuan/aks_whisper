@@ -28,8 +28,9 @@
         <div class="field">
           <label for="language">Language</label>
           <input type="text" id="language" spellcheck="false" autocomplete="off" placeholder="en"
-            aria-describedby="language-hint" />
-          <p class="hint" id="language-hint">A language code such as <code>en</code> or <code>de</code>, or <code>auto</code> to detect it each time. A fixed language is faster and more accurate.</p>
+            aria-describedby="language-msg language-hint" />
+          <p class="msg" id="language-msg" aria-live="polite"></p>
+          <p class="hint" id="language-hint">A language code such as <code>en</code> or <code>de</code>, or <code>auto</code> to detect it each time. Leave it empty for English. A fixed language is faster and more accurate.</p>
         </div>
         <div class="field check">
           <input type="checkbox" id="use-gpu" aria-describedby="gpu-hint" />
