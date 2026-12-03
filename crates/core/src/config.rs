@@ -239,18 +239,27 @@ impl Config {
     /// `<name>.corrupt` and defaults are returned with a warning for the UI/log. Other I/O
     /// errors return defaults with a warning and leave the file alone.
     pub fn load_or_default(path: &Path) -> (Self, Option<String>) {
+        let (c, warning, _) = Self::load_or_default_migrated(path);
+        (c, warning)
+    }
+
+    /// Like [`Config::load_or_default`], also reporting whether [`Config::migrate`] changed
+    /// the loaded file (so the caller can save the upgraded layout once).
+    pub fn load_or_default_migrated(path: &Path) -> (Self, Option<String>, bool) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None, false);
+            }
             Err(e) => {
                 let w = format!("cannot read config {}: {e}; using defaults", path.display());
-                return (Self::default(), Some(w));
+                return (Self::default(), Some(w), false);
             }
         };
         match toml::from_str::<Self>(&text) {
             Ok(mut c) => {
-                Self::migrate(&mut c);
-                (c, None)
+                let migrated = Self::migrate(&mut c);
+                (c, None, migrated)
             }
             Err(e) => {
                 let mut bad = path.as_os_str().to_owned();
@@ -265,7 +274,7 @@ impl Config {
                     path.display(),
                     e.message()
                 );
-                (Self::default(), Some(w))
+                (Self::default(), Some(w), false)
             }
         }
     }
@@ -502,5 +511,15 @@ mod tests {
         let (c, w) = Config::load_or_default(&p);
         assert!(w.is_none());
         assert!(c.stt.model_path.is_none() && c.models.active(ModelRole::Stt).is_some());
+        let (_, _, migrated) = Config::load_or_default_migrated(&p);
+        assert!(migrated);
+        c.save(&p).unwrap();
+        let (_, _, migrated) = Config::load_or_default_migrated(&p);
+        assert!(
+            !migrated,
+            "a saved migrated config needs no further migration"
+        );
+        let (_, _, migrated) = Config::load_or_default_migrated(&dir.path().join("none.toml"));
+        assert!(!migrated);
     }
 }

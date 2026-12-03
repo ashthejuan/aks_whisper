@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aks_audio::{MicConfig, VadConfig};
-use aks_core::{Config, PipelineOptions};
+use aks_core::{Config, ModelBackend, ModelEntry, ModelRole, PipelineOptions};
 use aks_platform::{InsertMethod as SinkMethod, InsertOptions};
 
 use crate::hotkeys;
@@ -19,7 +19,7 @@ const MAX_PREROLL_MS: u32 = 2_000;
 /// Which subsystems a settings save has to touch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Changes {
-    /// Reload the STT model (path or GPU flag changed).
+    /// Reload the STT model (effective active entry or GPU flag changed).
     pub model: bool,
     /// Rebuild the microphone.
     pub audio: bool,
@@ -33,10 +33,64 @@ pub struct Changes {
     pub vad: bool,
 }
 
-/// Compare two configs and report what must be re-applied.
-pub fn diff(old: &Config, new: &Config) -> Changes {
+/// Id shown for the in-memory dev-default model (never persisted).
+pub const DEV_DEFAULT_ID: &str = "dev-default";
+
+/// Registry entry standing in for the dev-default model file.
+pub fn dev_entry(path: &Path) -> ModelEntry {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    ModelEntry {
+        id: DEV_DEFAULT_ID.into(),
+        backend: ModelBackend::WhisperCpp,
+        name,
+        source: path.display().to_string(),
+        size_bytes: None,
+        language: None,
+        info: Some("Development default (not saved)".into()),
+        remote_model: None,
+        has_api_key: false,
+        timeout_secs: None,
+        downloaded: false,
+    }
+}
+
+/// The speech model the app runs: the active registered STT entry, else the in-memory
+/// dev default (if one was found), else none.
+pub fn effective_stt(cfg: &Config, dev_model: Option<&Path>) -> Option<ModelEntry> {
+    cfg.models
+        .active(ModelRole::Stt)
+        .cloned()
+        .or_else(|| dev_model.map(dev_entry))
+}
+
+/// Whether switching from `old` to `new` needs a model reload: a different entry, or the
+/// same entry with a changed source, remote model, timeout or API-key flag. Display fields
+/// (name, info, size) do not count.
+pub fn stt_changed(old: Option<&ModelEntry>, new: Option<&ModelEntry>) -> bool {
+    let key = |e: &ModelEntry| {
+        (
+            e.id.clone(),
+            e.backend,
+            e.source.clone(),
+            e.remote_model.clone(),
+            e.timeout_secs,
+            e.has_api_key,
+        )
+    };
+    old.map(key) != new.map(key)
+}
+
+/// Compare two configs and report what must be re-applied. `dev_model` is the in-memory
+/// dev default, so both sides are compared as the app actually runs them.
+pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
     Changes {
-        model: old.stt.model_path != new.stt.model_path || old.stt.use_gpu != new.stt.use_gpu,
+        model: stt_changed(
+            effective_stt(old, dev_model).as_ref(),
+            effective_stt(new, dev_model).as_ref(),
+        ) || old.stt.use_gpu != new.stt.use_gpu,
         audio: old.audio != new.audio,
         sink: old.insertion.method != new.insertion.method
             || old.insertion.restore_delay_ms != new.insertion.restore_delay_ms
@@ -87,11 +141,11 @@ pub fn validate_language(s: &str) -> Result<(), String> {
 }
 
 /// The config with only the fields the settings window edits taken from `incoming`; the
-/// rest (onboarding flag, initial prompt, pre-roll, type-apps list) stay as they are in
-/// `current`, so a window holding a stale copy cannot reset them.
+/// rest (onboarding flag, initial prompt, pre-roll, type-apps list, the model registry and
+/// the legacy `stt.model_path`) stay as they are in `current`, so a window holding a stale
+/// copy cannot reset them. Models change only through the model commands.
 pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
     let mut out = current.clone();
-    out.stt.model_path = incoming.stt.model_path.clone();
     out.stt.use_gpu = incoming.stt.use_gpu;
     out.stt.language = normalize_language(&incoming.stt.language);
     out.hotkey = incoming.hotkey.clone();
@@ -102,16 +156,6 @@ pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
     out.insertion.restore_delay_ms = incoming.insertion.restore_delay_ms;
     out.insertion.trailing_space = incoming.insertion.trailing_space;
     out.ui.sound_cues = incoming.ui.sound_cues;
-    out
-}
-
-/// The config as the app uses it: with the in-memory dev-default model filled in when none
-/// is configured. The dev default is never written to disk unless the user saves settings.
-pub fn effective(cfg: &Config, dev_model: Option<&Path>) -> Config {
-    let mut out = cfg.clone();
-    if out.stt.model_path.is_none() {
-        out.stt.model_path = dev_model.map(Path::to_path_buf);
-    }
     out
 }
 
@@ -198,7 +242,7 @@ mod tests {
     #[test]
     fn identical_configs_change_nothing() {
         let c = Config::default();
-        assert_eq!(diff(&c, &c.clone()), Changes::default());
+        assert_eq!(diff(&c, &c.clone(), None), Changes::default());
     }
 
     #[test]
@@ -207,14 +251,24 @@ mod tests {
         let check = |f: &dyn Fn(&mut Config), want: Changes| {
             let mut c = base.clone();
             f(&mut c);
-            assert_eq!(diff(&base, &c), want);
+            assert_eq!(diff(&base, &c, None), want);
         };
         check(
-            &|c| c.stt.model_path = Some("/m.bin".into()),
+            &|c| {
+                let id = c.models.add(ModelRole::Stt, entry("/m.bin"));
+                c.models.active_stt = Some(id);
+            },
             Changes {
                 model: true,
                 ..Changes::default()
             },
+        );
+        // Registering a model without activating it changes nothing at runtime.
+        check(
+            &|c| {
+                c.models.add(ModelRole::Stt, entry("/m.bin"));
+            },
+            Changes::default(),
         );
         check(
             &|c| c.stt.use_gpu = false,
@@ -324,6 +378,21 @@ mod tests {
     }
 
     #[test]
+    fn merge_never_takes_models_from_the_window() {
+        let mut current = Config::default();
+        let id = current.models.add(ModelRole::Stt, entry("/a.bin"));
+        current.models.active_stt = Some(id.clone());
+        let mut stale = Config::default();
+        stale.stt.model_path = Some("/legacy.bin".into());
+        stale.stt.use_gpu = false;
+        let m = merge_owned(&current, &stale);
+        assert_eq!(m.models, current.models);
+        assert_eq!(m.models.active_stt.as_deref(), Some(id.as_str()));
+        assert!(m.stt.model_path.is_none(), "legacy path is ignored");
+        assert!(!m.stt.use_gpu, "GPU flag is still owned by the window");
+    }
+
+    #[test]
     fn languages() {
         for ok in ["en", "DE", " auto ", "", "yue", "haw"] {
             assert!(validate_language(ok).is_ok(), "{ok}");
@@ -336,20 +405,77 @@ mod tests {
         assert!(validate(&c).unwrap_err().starts_with("Language:"));
     }
 
+    fn entry(source: &str) -> ModelEntry {
+        ModelEntry {
+            id: aks_core::new_model_id(),
+            backend: ModelBackend::WhisperCpp,
+            name: "x".into(),
+            source: source.into(),
+            size_bytes: None,
+            language: None,
+            info: None,
+            remote_model: None,
+            has_api_key: false,
+            timeout_secs: None,
+            downloaded: false,
+        }
+    }
+
     #[test]
-    fn effective_fills_only_a_missing_model() {
+    fn effective_stt_prefers_the_active_entry() {
         let dev = Path::new("/dev/model.bin");
         let mut c = Config::default();
+        let e = effective_stt(&c, Some(dev)).expect("dev default");
+        assert_eq!(e.id, DEV_DEFAULT_ID);
+        assert_eq!(e.source, "/dev/model.bin");
+        assert_eq!(e.name, "model.bin");
+        let id = c.models.add(ModelRole::Stt, entry("/mine.bin"));
+        // Registered but inactive: still the dev default.
         assert_eq!(
-            effective(&c, Some(dev)).stt.model_path.as_deref(),
-            Some(dev)
+            effective_stt(&c, Some(dev)).map(|e| e.id),
+            Some(DEV_DEFAULT_ID.into())
         );
-        c.stt.model_path = Some("/mine.bin".into());
-        assert_eq!(
-            effective(&c, Some(dev)).stt.model_path.as_deref(),
-            Some(Path::new("/mine.bin"))
-        );
-        assert!(effective(&Config::default(), None).stt.model_path.is_none());
+        c.models.active_stt = Some(id.clone());
+        assert_eq!(effective_stt(&c, Some(dev)).map(|e| e.id), Some(id));
+        assert!(effective_stt(&Config::default(), None).is_none());
+    }
+
+    #[test]
+    fn model_change_rules() {
+        let a = entry("/a.bin");
+        let mut b = a.clone();
+        assert!(!stt_changed(Some(&a), Some(&b)));
+        b.name = "renamed".into();
+        b.info = Some("detected".into());
+        b.size_bytes = Some(5);
+        assert!(!stt_changed(Some(&a), Some(&b)), "display fields only");
+        for f in [
+            |e: &mut ModelEntry| e.source = "/other.bin".into(),
+            |e: &mut ModelEntry| e.remote_model = Some("whisper-1".into()),
+            |e: &mut ModelEntry| e.timeout_secs = Some(9),
+            |e: &mut ModelEntry| e.has_api_key = true,
+            |e: &mut ModelEntry| e.id = "m-other".into(),
+        ] {
+            let mut c = a.clone();
+            f(&mut c);
+            assert!(stt_changed(Some(&a), Some(&c)));
+        }
+        assert!(stt_changed(None, Some(&a)));
+        assert!(stt_changed(Some(&a), None));
+        assert!(!stt_changed(None, None));
+    }
+
+    #[test]
+    fn diff_compares_effective_models() {
+        let dev = Path::new("/dev/model.bin");
+        let mut with = Config::default();
+        let id = with.models.add(ModelRole::Stt, entry("/a.bin"));
+        with.models.active_stt = Some(id);
+        // No entry -> dev default -> entry: reload both ways.
+        assert!(diff(&Config::default(), &with, Some(dev)).model);
+        assert!(diff(&with, &Config::default(), Some(dev)).model);
+        // Same dev default on both sides: nothing to reload.
+        assert!(!diff(&Config::default(), &Config::default(), Some(dev)).model);
     }
 
     #[test]

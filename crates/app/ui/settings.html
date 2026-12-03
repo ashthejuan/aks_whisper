@@ -16,14 +16,15 @@
       <section class="chapter" aria-labelledby="h-model">
         <h2 id="h-model">Speech model</h2>
         <div class="field">
-          <label for="model-path">Model file</label>
+          <label for="model-path">Active model</label>
           <div class="row">
-            <input class="grow" type="text" id="model-path" spellcheck="false" autocomplete="off"
-              placeholder="/path/to/ggml-large-v3-turbo-q5_0.bin" aria-describedby="model-status model-hint" />
+            <input class="grow" type="text" id="model-path" readonly spellcheck="false" autocomplete="off"
+              placeholder="No model selected" aria-describedby="model-status model-hint" />
             <button type="button" id="browse">Browse…</button>
           </div>
           <p class="msg" id="model-status" role="status"></p>
-          <p class="hint" id="model-hint">A Whisper model in ggml format (<code>.bin</code>). Changing it reloads the model in the background; dictation keeps working with the old one until the new one is ready.</p>
+          <p class="msg" id="model-add-msg" role="alert"></p>
+          <p class="hint" id="model-hint">The active speech model. Browse adds a Whisper model (ggml <code>.bin</code>) and switches to it in the background; dictation keeps working with the old one until the new one is ready.</p>
         </div>
         <div class="field">
           <label for="language">Language</label>

@@ -1,10 +1,42 @@
 //! The settings and onboarding windows, created on demand and reused while open.
 //!
 //! These are ordinary focusable windows; the (future) dictation overlay is not one of them.
+//!
+//! Both windows accept dropped model files/folders: the native drag-drop handler stays on
+//! (Tauri's default) and [`forward_drops`] re-emits drops to the window's own page as
+//! `model-drag` / `model-drop` events (see the app command contract).
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use serde::Serialize;
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::app::AppState;
+
+/// Event sent to a window while files are dragged over it.
+pub const MODEL_DRAG: &str = "model-drag";
+/// Event sent to a window when files are dropped on it.
+pub const MODEL_DROP: &str = "model-drop";
+
+/// Payload of [`MODEL_DRAG`]: `"enter"` (with position) or `"leave"`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DragPayload {
+    pub state: &'static str,
+    /// Logical (CSS px) position inside the window; 0 for `leave`.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Payload of [`MODEL_DROP`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DropPayload {
+    /// Absolute paths of the dropped files and folders.
+    pub paths: Vec<String>,
+    /// Logical (CSS px) drop position inside the window, for hit-testing drop zones.
+    pub x: f64,
+    pub y: f64,
+}
 
 pub const SETTINGS: &str = "settings";
 pub const ONBOARDING: &str = "onboarding";
@@ -22,6 +54,7 @@ pub fn open_settings(app: &AppHandle) -> tauri::Result<()> {
     if !created {
         return Ok(());
     }
+    forward_drops(&win);
     // Recording a shortcut suspends the hotkeys; make sure closing the window resumes them.
     let handle = app.clone();
     win.on_window_event(move |ev| {
@@ -36,15 +69,61 @@ pub fn open_settings(app: &AppHandle) -> tauri::Result<()> {
 
 /// Open (or focus) the onboarding / permissions window.
 pub fn open_onboarding(app: &AppHandle) -> tauri::Result<()> {
-    open(
+    let (win, created) = open(
         app,
         ONBOARDING,
         "Set up aks_whisper",
         "onboarding.html",
         560.0,
         600.0,
-    )
-    .map(|_| ())
+    )?;
+    if created {
+        forward_drops(&win);
+    }
+    Ok(())
+}
+
+/// Re-emit native drag-drop events to the window's own page in logical coordinates.
+fn forward_drops(win: &WebviewWindow) {
+    let target = EventTarget::webview_window(win.label());
+    let handle = win.clone();
+    win.on_window_event(move |ev| {
+        let WindowEvent::DragDrop(dd) = ev else {
+            return;
+        };
+        let scale = handle.scale_factor().unwrap_or(1.0);
+        match dd {
+            DragDropEvent::Enter { position, .. } => {
+                let p = position.to_logical::<f64>(scale);
+                let payload = DragPayload {
+                    state: "enter",
+                    x: p.x,
+                    y: p.y,
+                };
+                let _ = handle.emit_to(target.clone(), MODEL_DRAG, payload);
+            }
+            DragDropEvent::Leave => {
+                let payload = DragPayload {
+                    state: "leave",
+                    x: 0.0,
+                    y: 0.0,
+                };
+                let _ = handle.emit_to(target.clone(), MODEL_DRAG, payload);
+            }
+            DragDropEvent::Drop { paths, position } => {
+                let p = position.to_logical::<f64>(scale);
+                let payload = DropPayload {
+                    paths: paths.iter().map(|p| p.display().to_string()).collect(),
+                    x: p.x,
+                    y: p.y,
+                };
+                tracing::debug!(count = payload.paths.len(), "files dropped");
+                let _ = handle.emit_to(target.clone(), MODEL_DROP, payload);
+            }
+            // `Over` fires on every mouse move; the page does not need it.
+            _ => {}
+        }
+    });
 }
 
 /// Open settings without blocking the caller (window creation is async-safe off the main

@@ -86,8 +86,8 @@ pub struct ModelEntry {
 }
 
 impl ModelEntry {
-    /// Update in place from a re-detected `new` entry: keeps the id and user-owned fields
-    /// (API key flag, downloaded flag, timeout) and takes detection fields only when set.
+    /// Update in place from a re-added `new` entry: keeps the id and the API-key and
+    /// downloaded flags, takes the timeout as given, and detection fields only when set.
     fn merge_update(&mut self, new: ModelEntry) {
         self.backend = new.backend;
         if !new.name.is_empty() {
@@ -98,7 +98,8 @@ impl ModelEntry {
         self.info = new.info.or_else(|| self.info.take());
         self.has_api_key |= new.has_api_key;
         self.downloaded |= new.downloaded;
-        self.timeout_secs = new.timeout_secs.or(self.timeout_secs);
+        // Taken as given: re-adding without a timeout resets it to the default.
+        self.timeout_secs = new.timeout_secs;
     }
 
     /// Build a new entry (with a fresh id) from a detection result.
@@ -289,7 +290,10 @@ mod tests {
         assert_eq!(id, id2);
         let e = &m.stt[0];
         assert!(e.has_api_key && e.downloaded);
-        assert_eq!(e.timeout_secs, Some(99));
+        assert_eq!(
+            e.timeout_secs, None,
+            "re-adding without a timeout resets it"
+        );
         assert_eq!(e.name, "x");
         assert_eq!(e.info.as_deref(), Some("old info"));
         assert_eq!(e.language.as_deref(), Some("en"));

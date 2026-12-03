@@ -39,7 +39,6 @@
   }
 
   function fill(cfg) {
-    els.modelPath.value = cfg.stt.model_path || "";
     els.language.value = cfg.stt.language || "";
     els.useGpu.checked = !!cfg.stt.use_gpu;
     els.hotkey.value = cfg.hotkey.trigger || "";
@@ -55,8 +54,6 @@
 
   function collect() {
     const cfg = structuredClone(saved);
-    const path = els.modelPath.value.trim();
-    cfg.stt.model_path = path === "" ? null : path;
     // Empty means English, matching the placeholder (Rust normalises the same way).
     cfg.stt.language = els.language.value.trim().toLowerCase() || "en";
     cfg.stt.use_gpu = els.useGpu.checked;
@@ -323,15 +320,30 @@
     updateSave();
   }
 
-  async function browse() {
+  // Models are managed by the model commands, not the settings form (interim UI).
+  // Errors go to #model-add-msg, which renderStatus never overwrites.
+  async function refreshModel() {
     try {
-      const path = await invoke("pick_model_file");
+      const v = await invoke("list_models");
+      const active = v.stt.find((e) => e.active);
+      els.modelPath.value = active ? active.name : "";
+      els.modelPath.title = active ? active.source : "";
+    } catch (err) {
+      setMsg($("model-add-msg"), String(err), "error");
+    }
+  }
+
+  async function browse() {
+    const msg = $("model-add-msg");
+    try {
+      const path = await invoke("pick_model_path", { directory: false });
       if (path) {
-        els.modelPath.value = path;
-        onEdit();
+        setMsg(msg, "", "");
+        await invoke("add_model", { input: path, role: "stt", activate: true });
+        await refreshModel();
       }
     } catch (err) {
-      setMsg($("model-status"), String(err), "error");
+      setMsg(msg, String(err), "error");
     }
   }
 
@@ -367,6 +379,8 @@
       invoke("open_onboarding").catch(() => {}),
     );
     listen("status", renderStatus);
+    listen("models-changed", refreshModel);
+    refreshModel();
     updateSave();
   }
 

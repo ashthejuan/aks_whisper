@@ -9,6 +9,7 @@
 //! - hook dispatcher / model loader / blocking command workers: send commands or
 //!   [`UiMsg`]s.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,6 +23,7 @@ use aks_core::{
 use aks_platform::permissions::{self, PermissionState, PermissionStatus};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::downloads::Downloads;
 use crate::hotkeys::{HotkeyCtx, Hotkeys};
 use crate::mic::LazyMic;
 use crate::settings::{self, Changes};
@@ -29,7 +31,7 @@ use crate::sink::AppSink;
 use crate::sound::{self, Cue};
 use crate::status::{InsertProblem, LastTranscript, ModelStatus, Status, StatusView};
 use crate::tray::Tray;
-use crate::{model, window};
+use crate::{model, models, window};
 
 /// How long a notice (errors, "no speech") stays in the status line.
 const NOTICE_TTL: Duration = Duration::from_secs(6);
@@ -64,13 +66,75 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Model load bookkeeping: the latest request and the one last handed to the pipeline.
+/// The engine last handed to the pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    /// Generation of the request that produced it.
+    pub generation: u64,
+    /// Registry id (`"dev-default"` for the dev default).
+    pub id: String,
+    /// Display name of the entry.
+    pub name: String,
+}
+
+/// Model load bookkeeping: the latest request, the one last handed to the pipeline, and
+/// what the pipeline runs.
+///
+/// Every `SetEngine` handoff yields exactly one `ModelLoaded`, in order, so `pending`
+/// pairs each event with the generation it belongs to; an event for anything other than
+/// the current `running` engine (e.g. a deferred swap that was followed by an unload) is
+/// stale and ignored.
 #[derive(Debug, Default)]
 pub struct ModelGen {
     pub requested: u64,
     pub handed: u64,
-    /// Name and load time of the engine the pipeline is running, if any.
-    pub loaded: Option<(String, u64)>,
+    /// Set at handoff (before the pipeline confirms); `None` after an unload.
+    pub running: Option<Running>,
+    /// Load time of `running`, once the pipeline confirmed it.
+    pub load_ms: Option<u64>,
+    /// Generations handed over whose `ModelLoaded` has not arrived yet.
+    pending: VecDeque<u64>,
+}
+
+impl ModelGen {
+    /// Start a new request; returns its generation.
+    pub fn request(&mut self) -> u64 {
+        self.requested += 1;
+        self.requested
+    }
+
+    /// Record a handoff of `generation`'s engine to the pipeline.
+    pub fn hand_over(&mut self, generation: u64, id: &str, name: &str) {
+        self.handed = generation;
+        self.running = Some(Running {
+            generation,
+            id: id.to_string(),
+            name: name.to_string(),
+        });
+        self.load_ms = None;
+        self.pending.push_back(generation);
+    }
+
+    /// Record an unload request (nothing runs once the pipeline applies it).
+    pub fn unload(&mut self) {
+        let generation = self.request();
+        self.handed = generation;
+        self.running = None;
+        self.load_ms = None;
+    }
+
+    /// The pipeline confirmed a handoff. Returns `(name, load_ms)` to show as Ready, or
+    /// `None` when the event is stale or a newer load is in flight.
+    pub fn on_loaded(&mut self, load_ms: u64) -> Option<(String, u64)> {
+        let generation = self.pending.pop_front()?;
+        let running = self
+            .running
+            .as_ref()
+            .filter(|r| r.generation == generation)?;
+        let name = running.name.clone();
+        self.load_ms = Some(load_ms);
+        (self.handed == self.requested).then_some((name, load_ms))
+    }
 }
 
 /// Shared app state (`app.state::<AppState>()`).
@@ -79,8 +143,11 @@ pub struct AppState {
     pub config: Mutex<Config>,
     /// Where the config is saved; `None` when the OS has no config directory.
     pub config_path: Option<PathBuf>,
-    /// Model found next to the working directory when none is configured (dev builds).
+    /// Default model found next to the working directory (dev builds). Used in memory only,
+    /// while no STT entry is active.
     pub dev_model: Option<PathBuf>,
+    /// Default-model download jobs.
+    pub downloads: Downloads,
     /// Held across diff + save + apply so concurrent saves apply in order.
     pub apply_lock: Mutex<()>,
     pub pipeline: PipelineHandle,
@@ -112,9 +179,9 @@ impl AppState {
         lock(&self.status).view()
     }
 
-    /// The config with the in-memory dev-default model filled in.
-    pub fn effective_config(&self) -> Config {
-        settings::effective(&lock(&self.config), self.dev_model.as_deref())
+    /// Whether a speech model is configured (an active entry or the dev default).
+    pub fn has_speech_model(&self) -> bool {
+        settings::effective_stt(&lock(&self.config), self.dev_model.as_deref()).is_some()
     }
 
     /// Whether the configured trigger is a single modifier (which needs the key hook).
@@ -224,15 +291,18 @@ fn missing(p: PermissionState) -> bool {
 ///
 /// Until the user has pressed Done once (`onboarding_done`), a missing Input Monitoring also
 /// opens it even for a combo trigger, so first-time users see the optional permission;
-/// after Done, only required permissions do.
+/// after Done, only required permissions do. Likewise, before Done, having no speech model
+/// (no active entry and no dev default) opens it so the user can pick or download one.
 pub fn needs_onboarding(
     perms: &PermissionStatus,
     trigger_is_modifier: bool,
     onboarding_done: bool,
+    has_speech_model: bool,
 ) -> bool {
     missing(perms.microphone)
         || missing(perms.accessibility)
         || ((trigger_is_modifier || !onboarding_done) && missing(perms.input_monitoring))
+        || (!onboarding_done && !has_speech_model)
 }
 
 /// Config file location: `$AKS_CONFIG` if set (tests, smoke runs), else the OS default.
@@ -249,23 +319,30 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
 
     let config_path = config_path();
-    let (config, warning) = match &config_path {
-        Some(p) => Config::load_or_default(p),
+    let (config, warning, migrated) = match &config_path {
+        Some(p) => Config::load_or_default_migrated(p),
         None => (
             Config::default(),
             Some("no config directory; settings cannot be saved".to_string()),
+            false,
         ),
     };
     tracing::info!(path = ?config_path, "config loaded");
-    let dev_model = if config.stt.model_path.is_none() {
-        model::find_default_model()
-    } else {
-        None
-    };
-    if let Some(p) = &dev_model {
-        tracing::info!(path = %p.display(), "no model configured; using the dev default");
+    if migrated && let Some(p) = &config_path {
+        match config.save(p) {
+            Ok(()) => tracing::info!("config migrated to the model registry and saved"),
+            Err(e) => tracing::warn!("config migrated but not saved: {e:#}"),
+        }
     }
-    let effective = settings::effective(&config, dev_model.as_deref());
+    // Looked up even when an entry is active, so removing it can fall back to this.
+    let dev_model = model::find_default_model();
+    let effective = settings::effective_stt(&config, dev_model.as_deref());
+    if let Some(e) = &effective
+        && e.id == settings::DEV_DEFAULT_ID
+    {
+        tracing::info!(path = %e.source, "no model selected; using the dev default");
+    }
+    let use_gpu = config.stt.use_gpu;
 
     let (ui_tx, ui_rx) = mpsc::channel();
     if let Some(w) = warning {
@@ -293,11 +370,17 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         Ok(Trigger::Modifier(_))
     );
     let perms = permissions::status();
-    let show_onboarding = needs_onboarding(&perms, is_modifier, config.ui.onboarding_done);
+    let show_onboarding = needs_onboarding(
+        &perms,
+        is_modifier,
+        config.ui.onboarding_done,
+        effective.is_some(),
+    );
     app.manage(AppState {
         config: Mutex::new(config),
         config_path,
         dev_model,
+        downloads: Downloads::default(),
         apply_lock: Mutex::new(()),
         pipeline,
         status: Mutex::new(Status {
@@ -320,7 +403,9 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || run_ui_updater(&ui_handle, &ui_rx, &tray, &ui_tx))?;
 
     // The model takes longest: start it first (it only spawns a loader thread).
-    model::load_in_background(&handle, effective.stt.model_path, effective.stt.use_gpu);
+    model::load_in_background(&handle, effective, use_gpu);
+    // Migrated entries lack size/details; fill them in without blocking startup.
+    models::redetect_in_background(&handle);
 
     // Registering shortcuts waits for the main thread, so do it once the event loop runs.
     let start_handle = handle.clone();
@@ -357,13 +442,8 @@ pub fn apply_config(app: &AppHandle, incoming: &Config) -> Result<Vec<String>, S
         let mut cfg = lock(&state.config);
         let merged = settings::merge_owned(&cfg, incoming);
         settings::validate(&merged)?;
-        // Compare what the app actually uses, so clearing the model field while the dev
-        // default is in effect does not reload the same file.
-        let dev = state.dev_model.as_deref();
-        let changes = settings::diff(
-            &settings::effective(&cfg, dev),
-            &settings::effective(&merged, dev),
-        );
+        // Compares the effective speech models (including the dev default).
+        let changes = settings::diff(&cfg, &merged, state.dev_model.as_deref());
         merged.save(&path).map_err(|e| format!("{e:#}"))?;
         *cfg = merged.clone();
         (merged, changes)
@@ -407,8 +487,8 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         state.update_status(|s| s.hotkey_error = result.err());
     }
     if ch.model {
-        let eff = settings::effective(cfg, state.dev_model.as_deref());
-        model::load_in_background(app, eff.stt.model_path, eff.stt.use_gpu);
+        let eff = settings::effective_stt(cfg, state.dev_model.as_deref());
+        model::load_in_background(app, eff, cfg.stt.use_gpu);
     }
     warnings
 }
@@ -630,17 +710,16 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
         }
         PipelineEvent::TooShort => tracing::debug!("recording too short; ignored"),
         PipelineEvent::ModelLoaded { name, load_ms } => {
-            let current = {
-                let mut g = lock(&state.model_gen);
-                // The pipeline now runs this engine, whatever the status shows.
-                g.loaded = Some((name.clone(), load_ms));
-                g.handed == g.requested
-            };
-            if current {
-                tracing::info!(%name, load_ms, "model ready");
-                lock(&state.status).model = ModelStatus::Ready { name, load_ms };
-            } else {
-                tracing::info!(%name, "model loaded, but a newer load is in flight");
+            let ready = lock(&state.model_gen).on_loaded(load_ms);
+            match ready {
+                Some((display, load_ms)) => {
+                    tracing::info!(engine = %name, load_ms, "model ready");
+                    lock(&state.status).model = ModelStatus::Ready {
+                        name: display,
+                        load_ms,
+                    };
+                }
+                None => tracing::info!(engine = %name, "stale or superseded model handoff"),
             }
         }
         PipelineEvent::ModelError { message } => {
@@ -663,46 +742,85 @@ mod tests {
     }
 
     #[test]
+    fn model_gen_ignores_stale_handoffs() {
+        let mut g = ModelGen::default();
+        let a = g.request();
+        g.hand_over(a, "a", "A");
+        assert_eq!(g.on_loaded(5), Some(("A".into(), 5)));
+        assert_eq!(g.running.as_ref().map(|r| r.id.as_str()), Some("a"));
+        // A newer request in flight: the confirmation is recorded but not shown.
+        let b = g.request();
+        g.hand_over(b, "b", "B");
+        let c = g.request();
+        assert_eq!(g.on_loaded(7), None);
+        assert_eq!(g.load_ms, Some(7));
+        assert_ne!(g.handed, g.requested);
+        // c fails: handed catches up; B keeps running.
+        g.handed = c;
+        assert_eq!(g.running.as_ref().map(|r| r.generation), Some(b));
+        // Handoff followed by an unload before the pipeline confirmed: stale.
+        let d = g.request();
+        g.hand_over(d, "d", "D");
+        g.unload();
+        assert_eq!(g.on_loaded(9), None);
+        assert!(g.running.is_none() && g.load_ms.is_none());
+        // No pending handoff at all (e.g. a LoadModel from elsewhere): ignored.
+        assert_eq!(g.on_loaded(1), None);
+    }
+
+    #[test]
     fn onboarding_rules() {
         use PermissionState::*;
         for done in [false, true] {
             assert!(!needs_onboarding(
                 &perms(Granted, Granted, Granted),
                 true,
-                done
+                done,
+                true
             ));
             assert!(!needs_onboarding(
                 &perms(Granted, NotApplicable, NotApplicable),
                 true,
-                done
+                done,
+                true
             ));
             assert!(needs_onboarding(
                 &perms(Granted, Denied, Granted),
                 false,
-                done
+                done,
+                true
             ));
             assert!(needs_onboarding(
                 &perms(NotDetermined, Granted, Granted),
                 false,
-                done
+                done,
+                true
             ));
             // Required for a modifier trigger, before or after Done.
             assert!(needs_onboarding(
                 &perms(Granted, Granted, Denied),
                 true,
-                done
+                done,
+                true
             ));
         }
         // Optional for a combo: shown until Done, then no longer opened automatically.
         assert!(needs_onboarding(
             &perms(Granted, Granted, Denied),
             false,
-            false
+            false,
+            true
         ));
         assert!(!needs_onboarding(
             &perms(Granted, Granted, Denied),
             false,
+            true,
             true
         ));
+        // No speech model: shown until Done.
+        let ok = perms(Granted, Granted, Granted);
+        assert!(needs_onboarding(&ok, false, false, false));
+        assert!(!needs_onboarding(&ok, false, true, false));
+        assert!(!needs_onboarding(&ok, false, false, true));
     }
 }
