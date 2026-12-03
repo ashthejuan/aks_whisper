@@ -196,6 +196,13 @@ fn check_opts(opts: &SttOpts) -> Result<()> {
     Ok(())
 }
 
+/// C trampoline for whisper's abort callback. `user_data` is a `*const AbortFlag`.
+unsafe extern "C" fn abort_trampoline(user_data: *mut std::ffi::c_void) -> bool {
+    // SAFETY: see `build_params`; the pointer is a live `&AbortFlag` for the whole call.
+    let flag = unsafe { &*user_data.cast::<AbortFlag>() };
+    flag.is_aborted()
+}
+
 fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     p.set_n_threads(thread_count(opts));
@@ -217,10 +224,21 @@ fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     }
     // Abort is polled by whisper.cpp between decoder steps and encoder graph nodes on ggml
     // backends. A Core ML encode is a single opaque call and cannot be interrupted mid-run;
-    // the abort takes effect once it returns. Note: whisper-rs 0.16's
-    // `set_abort_callback_safe` leaks one small boxed closure per call. Accepted.
-    if let Some(flag) = opts.abort.clone() {
-        p.set_abort_callback_safe(move || flag.is_aborted());
+    // the abort takes effect once it returns.
+    //
+    // We do not use whisper-rs 0.16's `set_abort_callback_safe`: its trampoline casts the
+    // user data to the closure type while the data is really a `Box<dyn FnMut>`, which is
+    // undefined behavior and made every encode "fail" with error -6. Instead the user data
+    // points at the caller's `AbortFlag`, which `opts` keeps alive for the whole `full()`
+    // call. Nothing is boxed or leaked.
+    if let Some(flag) = opts.abort.as_ref() {
+        // SAFETY: `flag` is borrowed from `opts` (lifetime 'a), which outlives the returned
+        // params; the trampoline only reads through the pointer (atomic load) and never
+        // mutates it; `whisper_full` runs on the calling thread within that lifetime.
+        unsafe {
+            p.set_abort_callback(Some(abort_trampoline));
+            p.set_abort_callback_user_data(std::ptr::from_ref(flag).cast_mut().cast());
+        }
     }
     p
 }

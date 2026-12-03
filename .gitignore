@@ -20,3 +20,7 @@ eval/audio/
 
 # Local model downloads for spikes
 /models/
+
+# Local agent skills
+.agents/
+skills-lock.json
