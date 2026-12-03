@@ -1,5 +1,20 @@
 //! Shared types and traits for aks_whisper.
 
+pub mod cleanup;
+pub mod config;
+pub mod hotkey;
+pub mod pipeline;
+
+pub use cleanup::clean_transcript;
+pub use config::{
+    AudioConfig, Config, HotkeyConfig, HotkeyMode, InsertMethod, InsertionConfig, PipelineConfig,
+    SttConfig, UiConfig,
+};
+pub use hotkey::{ModifierKey, Trigger};
+pub use pipeline::{
+    Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions, PipelineState,
+};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

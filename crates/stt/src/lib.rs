@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
-use aks_core::{SttEngine, SttOpts};
+use aks_core::{AbortFlag, SttEngine, SttOpts};
 use anyhow::{Context, Result, anyhow};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -215,6 +215,9 @@ fn build_params<'a>(opts: &'a SttOpts, audio_ctx: u32) -> FullParams<'a, 'a> {
     if let Some(prompt) = opts.initial_prompt.as_deref().filter(|s| !s.is_empty()) {
         p.set_initial_prompt(prompt);
     }
+    if let Some(flag) = opts.abort.clone() {
+        p.set_abort_callback_safe(move || flag.is_aborted());
+    }
     p
 }
 
@@ -233,6 +236,9 @@ impl SttEngine for WhisperCppEngine {
         state
             .full(build_params(opts, audio_ctx), pcm_16k_mono)
             .context("whisper inference failed")?;
+        if opts.abort.as_ref().is_some_and(AbortFlag::is_aborted) {
+            return Err(anyhow!("transcription cancelled"));
+        }
         let mut text = String::new();
         for seg in state.as_iter() {
             let s = seg.to_str_lossy().context("invalid segment text")?;
