@@ -2,6 +2,7 @@
 
 pub mod cleanup;
 pub mod config;
+pub mod endpoint;
 pub mod hotkey;
 pub mod models;
 pub mod pipeline;
