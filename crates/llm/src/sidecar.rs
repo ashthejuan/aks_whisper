@@ -24,6 +24,13 @@
 //! start does not spawn until every abandoned start has reaped its child, so two servers
 //! never run at once.
 //!
+//! Killing a server waits for the child to exit, which can take a while, so a transition
+//! never drops a live [`ServerProcess`] itself: `halt`, `reap_idle` and `finish_start`
+//! hand it back as a [`Retired`] and the caller drops it after releasing the lock. (A
+//! process that already exited on its own, in `note_exit`, is reaped and cheap to drop.)
+//! A retired process still counts in `starts_in_flight` until [`Shared::retire`] has killed
+//! it, so a newer start cannot spawn while the old server is still shutting down.
+//!
 //! The start thread holds only a `Weak` to the sidecar: dropping the last handle cancels it.
 
 mod process;
@@ -292,6 +299,18 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Kill a retired server with the lock released, then let a waiting start proceed.
+    fn retire(&self, retired: Retired) {
+        if retired.is_none() {
+            return;
+        }
+        drop(retired);
+        let mut inner = self.lock();
+        inner.starts_in_flight = inner.starts_in_flight.saturating_sub(1);
+        drop(inner);
+        self.start_done.notify_all();
+    }
+
     fn wake_reaper(&self) {
         if let Some(t) = self.reaper.get() {
             t.unpark();
@@ -312,6 +331,10 @@ enum State {
     Ready(Running),
     Failed(SidecarError),
 }
+
+/// A server taken out of the state machine and counted in `starts_in_flight`. Pass it to
+/// [`Shared::retire`], which kills it with the lock released and then uncounts it.
+type Retired = Option<ServerProcess>;
 
 struct Running {
     process: ServerProcess,
@@ -374,13 +397,25 @@ impl Inner {
         self.start_seq == id && matches!(self.state, State::Starting)
     }
 
-    /// Starting → Ready | Failed. A stale start's process is dropped (killed) here. Called
-    /// exactly once per started ticket.
-    fn finish_start(&mut self, id: u64, result: Result<(ServerProcess, String), SidecarError>) {
-        self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+    /// Starting → Ready | Failed. A stale start's process is returned to be killed by the
+    /// caller, outside the lock. Called exactly once per started ticket.
+    #[must_use = "drop the retired process after releasing the lock"]
+    fn finish_start(
+        &mut self,
+        id: u64,
+        result: Result<(ServerProcess, String), SidecarError>,
+    ) -> Retired {
         if !self.is_current_start(id) {
-            return;
+            // This thread's slot stays counted until the process is retired.
+            return match result {
+                Ok((process, _)) => Some(process),
+                Err(_) => {
+                    self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
+                    None
+                }
+            };
         }
+        self.starts_in_flight = self.starts_in_flight.saturating_sub(1);
         match result {
             Ok((process, api_key)) => {
                 let base_url = format!("http://127.0.0.1:{}/v1", process.port());
@@ -403,14 +438,22 @@ impl Inner {
                 self.outcome = Some((id, Err(e)));
             }
         }
+        None
     }
 
-    /// Any state → Stopped, killing the server and cancelling a start in progress.
-    fn halt(&mut self) {
+    /// Any state → Stopped, cancelling a start in progress. Returns the server to kill.
+    #[must_use = "drop the retired process after releasing the lock"]
+    fn halt(&mut self) -> Retired {
         if matches!(self.state, State::Starting) {
             self.outcome = Some((self.start_seq, Err(SidecarError::Stopped)));
         }
-        self.state = State::Stopped;
+        match std::mem::replace(&mut self.state, State::Stopped) {
+            State::Ready(run) => {
+                self.starts_in_flight += 1;
+                Some(run.process)
+            }
+            _ => None,
+        }
     }
 
     /// Ready → Stopped when the process has died; an early death counts as a crash.
@@ -432,20 +475,20 @@ impl Inner {
     }
 
     /// Stop an unused server once the idle timeout has passed. Returns how long the reaper
-    /// may sleep before the next check.
-    fn reap_idle(&mut self, now: Instant) -> Duration {
+    /// may sleep before the next check, and the server to kill (outside the lock).
+    #[must_use = "drop the retired process after releasing the lock"]
+    fn reap_idle(&mut self, now: Instant) -> (Duration, Retired) {
         let (State::Ready(_), 0, Some(limit)) = (&self.state, self.leases, self.cfg.idle_timeout)
         else {
-            return REAPER_TICK;
+            return (REAPER_TICK, None);
         };
         let idle = now.saturating_duration_since(self.last_used);
         if idle < limit {
-            return (limit - idle).min(REAPER_TICK);
+            return ((limit - idle).min(REAPER_TICK), None);
         }
         tracing::info!("stopping idle llama-server");
         self.failures.clear();
-        self.halt();
-        REAPER_TICK
+        (REAPER_TICK, self.halt())
     }
 
     /// The error of start `id`, if it failed.
@@ -617,16 +660,20 @@ impl Sidecar {
         }
         inner.cfg = cfg;
         inner.failures.clear();
-        inner.halt();
+        let retired = inner.halt();
+        drop(inner);
         self.shared.start_done.notify_all();
+        self.shared.retire(retired);
     }
 
     /// Kill the server now (in-flight requests fail) and clear the crash-loop state.
     pub fn stop(&self) {
         let mut inner = self.shared.lock();
         inner.failures.clear();
-        inner.halt();
+        let retired = inner.halt();
+        drop(inner);
         self.shared.start_done.notify_all();
+        self.shared.retire(retired);
     }
 
     fn lease_if_ready(&self, inner: &mut Inner) -> Option<Lease> {
@@ -651,7 +698,9 @@ impl Sidecar {
             .name("llama-server-start".into())
             .spawn(move || run_start(weak, job, ticket));
         if let Err(e) = spawned {
-            inner.finish_start(id, Err(SidecarError::Spawn(e.to_string())));
+            // Nothing was launched, so there is no process to retire.
+            let retired = inner.finish_start(id, Err(SidecarError::Spawn(e.to_string())));
+            debug_assert!(retired.is_none());
             self.shared.start_done.notify_all();
         }
         Ok(id)
@@ -722,8 +771,9 @@ fn run_start(weak: Weak<Shared>, job: Option<Arc<ProcessJob>>, ticket: StartTick
         Err(SidecarError::Stopped)
     };
     if let Some(shared) = weak.upgrade() {
-        shared.lock().finish_start(id, result);
+        let retired = shared.lock().finish_start(id, result);
         shared.start_done.notify_all();
+        shared.retire(retired);
     }
 }
 
@@ -758,11 +808,12 @@ fn spawn_reaper(shared: &Arc<Shared>) {
 
 fn reaper_loop(weak: Weak<Shared>) {
     while let Some(shared) = weak.upgrade() {
-        let nap = {
+        let (nap, retired) = {
             let mut inner = shared.lock();
             inner.note_exit();
             inner.reap_idle(Instant::now())
         };
+        shared.retire(retired);
         drop(shared);
         thread::park_timeout(nap);
     }

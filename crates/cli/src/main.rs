@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use aks_audio::{Recorder, convert, wav};
 use aks_core::{ModelDescriptor, ModelRole, SAMPLE_RATE, SttEngine, SttOpts};
 use aks_stt::{AudioCtx, WhisperConfig, WhisperCppEngine};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -86,7 +86,8 @@ fn run_llm(args: LlmArgs) -> Result<()> {
     if !(args.timeout_secs.is_finite() && args.timeout_secs > 0.0) {
         bail!("--timeout-secs must be a positive number");
     }
-    let timeout = Duration::from_secs_f64(args.timeout_secs);
+    let timeout = Duration::try_from_secs_f64(args.timeout_secs)
+        .map_err(|_| anyhow!("--timeout-secs is too large"))?;
 
     // Keep the sidecar (and its lease) alive for the whole run.
     let mut sidecar = None;

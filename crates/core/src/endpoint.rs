@@ -118,6 +118,28 @@ pub fn is_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Maximum characters of an error response body included in messages.
+pub const BODY_SNIPPET_CHARS: usize = 300;
+/// Maximum bytes read from an error body.
+pub const ERROR_BODY_LIMIT: u64 = 64 * 1024;
+/// Maximum bytes read from a successful response body.
+pub const OK_BODY_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// The key to send as a bearer token: trimmed, or `None` when absent or blank.
+pub fn bearer_key(key: Option<&str>) -> Option<&str> {
+    key.map(str::trim).filter(|k| !k.is_empty())
+}
+
+/// A response body fit for an error message: the (trimmed) API key redacted, then
+/// trimmed and truncated to [`BODY_SNIPPET_CHARS`] characters (char-boundary safe).
+pub fn snippet(body: &str, key: Option<&str>) -> String {
+    let body = match bearer_key(key) {
+        Some(k) => body.replace(k, "<redacted>"),
+        None => body.to_string(),
+    };
+    body.trim().chars().take(BODY_SNIPPET_CHARS).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +272,23 @@ mod tests {
             assert!(is_loopback(u), "{u}");
         }
         assert!(!is_loopback("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn bearer_key_trims_and_drops_blank() {
+        assert_eq!(bearer_key(None), None);
+        assert_eq!(bearer_key(Some("  \n")), None);
+        assert_eq!(bearer_key(Some(" sk-1\n")), Some("sk-1"));
+    }
+
+    #[test]
+    fn snippet_redacts_trimmed_key_and_truncates() {
+        assert_eq!(
+            snippet("bad key sk-123 here", Some("sk-123\n")),
+            "bad key <redacted> here"
+        );
+        assert_eq!(snippet(&"x".repeat(1000), None).len(), BODY_SNIPPET_CHARS);
+        let multi = "\u{e9}".repeat(1000);
+        assert_eq!(snippet(&multi, None).chars().count(), BODY_SNIPPET_CHARS);
     }
 }

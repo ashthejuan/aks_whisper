@@ -370,7 +370,7 @@ fn free_port() -> std::io::Result<u16> {
 /// 32 hex chars for the per-launch API key.
 ///
 /// The key only keeps other local processes off the sidecar's port; it is not meant to
-/// resist a cryptographic attacker. On unix it comes from `/dev/urandom`. Otherwise (and as a
+/// resist a cryptographic attacker. On unix it comes from `/dev/urandom`, on Windows from `BCryptGenRandom`. Otherwise (and as a
 /// fallback) it is two SipHash outputs keyed by std's `RandomState`, whose keys are seeded
 /// from the OS random source, over time, pid and a counter.
 fn random_key() -> String {
@@ -386,7 +386,21 @@ fn os_random_key() -> Option<String> {
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn os_random_key() -> Option<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0u8; 16];
+    // SAFETY: no algorithm handle with the system-preferred RNG flag; `bytes` is a valid
+    // writable buffer for the whole call.
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    status
+        .is_ok()
+        .then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn os_random_key() -> Option<String> {
     None
 }

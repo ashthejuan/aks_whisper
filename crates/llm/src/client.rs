@@ -8,14 +8,23 @@
 //!
 //! A runtime is built per call (cheap, and a current-thread runtime must not be driven
 //! from two threads at once, so a shared one would serialize callers). Because a pooled
-//! connection would die with its runtime, the HTTP client keeps no idle connections.
+//! connection would die with its runtime, the HTTP client keeps no idle connections (and
+//! is HTTP/1 only, since HTTP/2 would multiplex over a connection owned by another runtime).
+//!
+//! The deadline covers the whole exchange, connect included, so the client sets no separate
+//! connect timeout. After the race ends the runtime is torn down with
+//! `shutdown_background`: a plain drop would wait for `spawn_blocking` work such as the
+//! hostname lookup, which can take many seconds and would defeat the timeout and abort.
 
 use std::fmt;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 use aks_core::AbortFlag;
-use aks_core::endpoint::{host_port, is_loopback, normalize_base_url};
+use aks_core::endpoint::{
+    ERROR_BODY_LIMIT, OK_BODY_LIMIT, bearer_key, host_port, is_loopback, normalize_base_url,
+    snippet,
+};
 use reqwest::StatusCode;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -23,13 +32,6 @@ use serde_json::{Map, Value};
 
 /// How often a pending request checks the abort flag and deadline.
 const ABORT_POLL: Duration = Duration::from_millis(50);
-/// Maximum characters of an error response body included in errors.
-const BODY_SNIPPET_CHARS: usize = 300;
-/// Maximum bytes read from an error body.
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
-/// Maximum bytes read from a successful response or stream.
-const OK_BODY_LIMIT: u64 = 4 * 1024 * 1024;
-
 /// Where and how to reach an OpenAI-compatible server.
 #[derive(Clone)]
 pub struct LlmEndpoint {
@@ -209,12 +211,18 @@ impl fmt::Debug for OpenAiLlmClient {
 impl OpenAiLlmClient {
     /// Build a client. Normalizes the base URL and trims the key; does not touch the network.
     pub fn new(ep: LlmEndpoint) -> anyhow::Result<Self> {
+        Self::with_builder(ep, Client::builder())
+    }
+
+    /// [`new`](Self::new) on a caller-configured builder (tests inject a DNS resolver).
+    fn with_builder(ep: LlmEndpoint, builder: reqwest::ClientBuilder) -> anyhow::Result<Self> {
         let base = normalize_base_url(&ep.base_url)?;
-        let mut b = Client::builder()
+        let mut b = builder
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(ep.timeout)
-            // Pooled connections would die with the per-call runtime.
+            // Pooled connections would die with the per-call runtime; HTTP/2 would share
+            // one connection across those runtimes, so stay on HTTP/1.
             .pool_max_idle_per_host(0)
+            .http1_only()
             .user_agent(concat!("aks_whisper/", env!("CARGO_PKG_VERSION")));
         if is_loopback(&base) {
             b = b.no_proxy();
@@ -223,10 +231,7 @@ impl OpenAiLlmClient {
             http: b.build()?,
             base,
             model: ep.model,
-            key: ep
-                .api_key
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty()),
+            key: bearer_key(ep.api_key.as_deref()).map(str::to_string),
             timeout: ep.timeout,
         })
     }
@@ -278,7 +283,8 @@ impl OpenAiLlmClient {
             .enable_all()
             .build()
             .map_err(|e| LlmError::Other(format!("couldn't start the request runtime: {e}")))?;
-        rt.block_on(async {
+        let rt = BackgroundRuntime(Some(rt));
+        rt.get().block_on(async {
             tokio::select! {
                 r = fut => r,
                 () = abort_requested(abort) => Err(LlmError::Aborted),
@@ -390,7 +396,7 @@ impl OpenAiLlmClient {
             }
             _ => Err(LlmError::Http {
                 status: status.as_u16(),
-                body: self.snippet(&self.read_error_body(resp).await),
+                body: snippet(&self.read_error_body(resp).await, self.key.as_deref()),
             }),
         }
     }
@@ -421,9 +427,8 @@ impl OpenAiLlmClient {
 
     fn transport_error(&self, e: reqwest::Error) -> LlmError {
         let host = host_port(&self.base);
-        if e.is_timeout() {
-            LlmError::Timeout(self.timeout)
-        } else if e.is_connect() {
+        // No reqwest-level timeout is set, so `run`'s deadline is the only timeout.
+        if e.is_connect() {
             LlmError::Connect(host)
         } else {
             LlmError::Other(format!("request to {host} failed: {}", e.without_url()))
@@ -432,10 +437,10 @@ impl OpenAiLlmClient {
 
     /// Parse a stream event or reply; an `{"error": ...}` payload is an error.
     fn parse_event(&self, text: &str) -> Result<RawChunk, LlmError> {
-        let chunk: RawChunk =
-            serde_json::from_str(text).map_err(|_| LlmError::BadResponse(self.snippet(text)))?;
+        let chunk: RawChunk = serde_json::from_str(text)
+            .map_err(|_| LlmError::BadResponse(snippet(text, self.key.as_deref())))?;
         if chunk.error.is_some() && chunk.choices.is_empty() {
-            return Err(LlmError::BadResponse(self.snippet(text)));
+            return Err(LlmError::BadResponse(snippet(text, self.key.as_deref())));
         }
         Ok(chunk)
     }
@@ -447,15 +452,6 @@ impl OpenAiLlmClient {
             return Err(LlmError::BadResponse("reply has no choices".into()));
         }
         Ok(chunk)
-    }
-
-    /// Truncated body text with the API key redacted.
-    fn snippet(&self, body: &str) -> String {
-        let body = match &self.key {
-            Some(k) => body.replace(k.as_str(), "<redacted>"),
-            None => body.to_string(),
-        };
-        body.trim().chars().take(BODY_SNIPPET_CHARS).collect()
     }
 
     /// Request body. A non-finite temperature is skipped. `extra` is merged last and can
@@ -485,6 +481,24 @@ impl OpenAiLlmClient {
         m.extend(req.extra.clone());
         m.insert("stream".into(), stream.into());
         serde_json::to_vec(&Value::Object(m)).unwrap_or_default()
+    }
+}
+
+/// Owns a runtime and shuts it down without waiting for blocking tasks (DNS lookups run
+/// there and can't be cancelled) when dropped, including on early return or panic.
+struct BackgroundRuntime(Option<tokio::runtime::Runtime>);
+
+impl BackgroundRuntime {
+    fn get(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("runtime present until drop")
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
     }
 }
 
@@ -672,6 +686,73 @@ mod tests {
 
     fn client(url: &str, key: Option<&str>) -> OpenAiLlmClient {
         OpenAiLlmClient::new(ep(url, key)).unwrap()
+    }
+
+    /// Resolver whose lookup blocks a `spawn_blocking` thread, like getaddrinfo does.
+    struct SlowResolver;
+
+    impl reqwest::dns::Resolve for SlowResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async {
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3)))
+                    .await
+                    .ok();
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::empty());
+                Ok(addrs)
+            })
+        }
+    }
+
+    fn slow_dns_client(timeout: Duration) -> OpenAiLlmClient {
+        let mut e = ep("http://slow-dns.test:8080", None);
+        e.timeout = timeout;
+        OpenAiLlmClient::with_builder(e, Client::builder().dns_resolver(Arc::new(SlowResolver)))
+            .unwrap()
+    }
+
+    #[test]
+    fn timeout_returns_promptly_despite_blocking_dns() {
+        let c = slow_dns_client(Duration::from_millis(200));
+        let start = Instant::now();
+        let err = c.chat(&req(), None).unwrap_err();
+        assert_eq!(err, LlmError::Timeout(Duration::from_millis(200)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn request_timeout_override_is_reported_and_enforced() {
+        let c = slow_dns_client(Duration::from_secs(30));
+        let r = ChatRequest {
+            timeout: Some(Duration::from_millis(150)),
+            ..req()
+        };
+        let start = Instant::now();
+        let err = c.chat(&r, None).unwrap_err();
+        assert_eq!(err, LlmError::Timeout(Duration::from_millis(150)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn abort_returns_promptly_despite_blocking_dns() {
+        let c = slow_dns_client(Duration::from_secs(30));
+        let abort = AbortFlag::new();
+        let a2 = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            a2.abort();
+        });
+        let start = Instant::now();
+        let err = c.chat(&req(), Some(&abort)).unwrap_err();
+        assert_eq!(err, LlmError::Aborted);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     fn req() -> ChatRequest {

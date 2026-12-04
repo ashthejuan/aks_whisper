@@ -8,6 +8,7 @@ use std::time::Duration;
 pub(crate) use aks_core::endpoint::host_port;
 use aks_core::endpoint::is_loopback;
 pub use aks_core::endpoint::normalize_base_url;
+use aks_core::endpoint::{ERROR_BODY_LIMIT, OK_BODY_LIMIT, bearer_key, snippet};
 use aks_core::{SttEngine, SttOpts};
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::StatusCode;
@@ -16,12 +17,6 @@ use serde::Deserialize;
 
 /// How often a pending request checks the abort flag.
 const ABORT_POLL: Duration = Duration::from_millis(50);
-/// Maximum characters of an error response body included in messages.
-const BODY_SNIPPET_CHARS: usize = 300;
-/// Maximum bytes read from an error body.
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
-/// Maximum bytes read from a successful response body.
-const OK_BODY_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Settings for an OpenAI-compatible STT endpoint.
 #[derive(Clone)]
@@ -59,25 +54,11 @@ fn build_client(timeout: Duration, base_url: &str) -> Result<Client> {
     b.build().context("failed to build HTTP client")
 }
 
-fn bearer(key: Option<&str>) -> Option<&str> {
-    key.filter(|k| !k.trim().is_empty())
-}
-
 /// Read at most `limit` bytes of a response body as lossy UTF-8.
 fn read_limited(resp: reqwest::blocking::Response, limit: u64) -> String {
     let mut buf = Vec::new();
     let _ = resp.take(limit).read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-/// Truncate to at most [`BODY_SNIPPET_CHARS`] characters (char-boundary safe), with the
-/// API key (if any) redacted first.
-fn snippet(body: &str, key: Option<&str>) -> String {
-    let body = match bearer(key) {
-        Some(k) => body.replace(k, "<redacted>"),
-        None => body.to_string(),
-    };
-    body.trim().chars().take(BODY_SNIPPET_CHARS).collect()
 }
 
 /// Encode 16 kHz mono f32 samples as a 16-bit PCM WAV in memory.
@@ -131,7 +112,7 @@ impl OpenAiSttEngine {
             client: build_client(config.timeout, &base)?,
             url: format!("{base}/audio/transcriptions"),
             model: config.model,
-            api_key: bearer(config.api_key.as_deref()).map(str::to_string),
+            api_key: bearer_key(config.api_key.as_deref()).map(str::to_string),
             name,
         })
     }
@@ -268,7 +249,7 @@ pub(crate) fn list_models_classified(
     let host = host_port(&base);
     let client = build_client(timeout, &base).map_err(Hard)?;
     let mut req = client.get(format!("{base}/models"));
-    if let Some(k) = bearer(api_key) {
+    if let Some(k) = bearer_key(api_key) {
         req = req.bearer_auth(k);
     }
     let resp = req.send().map_err(|e| {
@@ -335,7 +316,7 @@ pub(crate) fn probe_transcriptions(
         .text("model", model.to_string())
         .text("response_format", "json");
     let mut req = build_client(timeout, &base)?.post(&url).multipart(form);
-    if let Some(k) = bearer(api_key) {
+    if let Some(k) = bearer_key(api_key) {
         req = req.bearer_auth(k);
     }
     let resp = req.send().map_err(|e| {
@@ -470,6 +451,20 @@ mod engine_tests {
         for r in seen.lock().unwrap().iter() {
             assert!(!r.head.contains("authorization"));
         }
+    }
+
+    #[test]
+    fn key_with_trailing_newline_is_sent_trimmed() {
+        let (url, seen) = serve(|_| Reply::json(200, r#"{"text":"x"}"#));
+        let e = OpenAiSttEngine::new(cfg(&url, Some("  sk-trim\n"))).unwrap();
+        e.transcribe(&[0.0; 10], &SttOpts::default()).unwrap();
+        let seen = seen.lock().unwrap();
+        let line = seen[0]
+            .head
+            .lines()
+            .find(|l| l.starts_with("authorization:"))
+            .unwrap();
+        assert_eq!(line, "authorization: bearer sk-trim");
     }
 
     #[test]
