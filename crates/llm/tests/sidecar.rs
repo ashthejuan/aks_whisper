@@ -533,8 +533,13 @@ fn lease_outliving_stop_just_fails_requests() {
     let lease = sidecar.acquire().unwrap();
     sidecar.stop();
     assert!(gone(fx.last_pid()));
-    let err = chat(lease.llm_endpoint(Duration::from_secs(2)), "hi").unwrap_err();
-    assert!(matches!(err, LlmError::Connect(_)), "{err:?}");
+    let err = chat(lease.llm_endpoint(Duration::from_millis(500)), "hi").unwrap_err();
+    // Refused on unix; Windows retries a refused loopback connect for ~2 s, so the request
+    // times out there instead. Either way it fails without panicking.
+    assert!(
+        matches!(err, LlmError::Connect(_) | LlmError::Timeout(_)),
+        "{err:?}"
+    );
     drop(lease);
     assert_eq!(sidecar.status(), SidecarStatus::Stopped);
 }
