@@ -562,10 +562,11 @@ fn rewrite_engine_over_the_sidecar_disables_thinking() {
         "Hello there."
     );
     // A start that can't finish within the budget is a timeout, not an error.
+    // Budget must exceed the initial ~880 ms decode estimate so `send` actually attempts the start.
     let slow_sidecar = Sidecar::new(fx.config_loading("ok", 5_000));
     let slow = aks_llm::RewriteEngine::sidecar(slow_sidecar.clone(), None);
     let short = RewriteCtx {
-        budget: Duration::from_millis(300),
+        budget: Duration::from_millis(1_100),
         ..Default::default()
     };
     let t = Instant::now();

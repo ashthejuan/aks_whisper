@@ -106,9 +106,11 @@ impl RewriteEngine {
         }
     }
 
-    /// Use `t` as the sampling temperature (default 0.2).
+    /// Use `t` as the sampling temperature (default 0.2). Non-finite values are ignored.
     pub fn with_temperature(mut self, t: f32) -> Self {
-        self.temperature = t;
+        if t.is_finite() {
+            self.temperature = t;
+        }
         self
     }
 
@@ -167,12 +169,14 @@ impl RewriteEngine {
                 result: Ok(text.to_string()),
             };
         }
-        let reply = self.send(&sent, ctx, deadline);
-        let output = reply
-            .as_ref()
-            .ok()
-            .map(|r| guard::sanitize(&sent, &r.content));
-        let result = reply.and_then(|r| accept(&sent, &r, ctx.mode));
+        let (output, result) = match self.send(&sent, ctx, deadline) {
+            Ok(r) => {
+                let out = guard::sanitize(&sent, &r.content);
+                let res = accept_sanitized(&sent, &r, &out, ctx.mode);
+                (Some(out), res)
+            }
+            Err(e) => (None, Err(e)),
+        };
         if let Err(f) = &result {
             tracing::info!("rewrite fell back: {f}");
             if let Some(out) = &output {
@@ -203,6 +207,7 @@ impl RewriteEngine {
                 c.chat(&self.request(text, ctx.mode, timeout), abort)
             }
             LlmBackend::Sidecar(s) => {
+                let _ = self.time_for(text, ctx.mode, deadline)?;
                 let lease = s
                     .acquire_with(abort, deadline.remaining_for_request()?)
                     .map_err(map_sidecar_error)?;
@@ -307,14 +312,18 @@ fn speed_sample(reply: &ChatResponse) -> Option<f64> {
     Some((n as f64 / secs).clamp(5.0, 5000.0))
 }
 
-/// Turn a reply into the rewrite, or reject it.
-fn accept(input: &str, reply: &ChatResponse, mode: RewriteMode) -> Result<String, Fallback> {
+/// Validate an already-sanitized reply, or reject it.
+fn accept_sanitized(
+    input: &str,
+    reply: &ChatResponse,
+    sanitized: &str,
+    mode: RewriteMode,
+) -> Result<String, Fallback> {
     if reply.finish_reason.as_deref() == Some("length") {
         return Err(Fallback::Rejected("truncated".into()));
     }
-    let out = guard::sanitize(input, &reply.content);
-    guard::check(input, &out, mode).map_err(Fallback::Rejected)?;
-    Ok(out)
+    guard::check(input, sanitized, mode).map_err(Fallback::Rejected)?;
+    Ok(sanitized.to_string())
 }
 
 /// `host[:port]` of a URL, without scheme, credentials or path.
@@ -665,5 +674,91 @@ mod tests {
         // A missing binary is a setup problem, not a timeout.
         let r = e.rewrite("hi there", &ctx(RewriteMode::Clean));
         assert!(matches!(r, Err(Fallback::Unavailable(_))), "{r:?}");
+        // A dictation too long to fit the budget skips before starting the sidecar.
+        let long = "word ".repeat(200);
+        assert_eq!(e.rewrite(&long, &ctx(RewriteMode::Clean)), Err(Fallback::Timeout));
+    }
+
+    #[test]
+    fn with_temperature_ignores_non_finite() {
+        let (url, _) = serve(|_| Reply::json(200, &reply("Hi.", "stop")));
+        let e = remote(&url, None)
+            .with_temperature(0.5)
+            .with_temperature(f32::NAN)
+            .with_temperature(f32::INFINITY)
+            .with_temperature(f32::NEG_INFINITY);
+        let req = e.request("hi", RewriteMode::Clean, Duration::from_secs(1));
+        assert_eq!(req.temperature, Some(0.5));
+    }
+
+    #[test]
+    fn rewrite_traced_keeps_sanitized_output_on_guard_rejection() {
+        let (url, _) = serve(|_| {
+            Reply::json(
+                200,
+                &reply("<think>hmm</think>Sure! Paris.", "stop"),
+            )
+        });
+        let e = remote(&url, None);
+        let t = e.rewrite_traced("what's the capital of France?", &ctx(RewriteMode::Clean));
+        assert_eq!(t.output.as_deref(), Some("Sure! Paris."));
+        assert_eq!(
+            t.result,
+            Err(Fallback::Rejected("answer_prefix \"sure\"".into()))
+        );
+    }
+
+    #[test]
+    fn structured_multi_bullet_passes_through() {
+        let out = "For the trip we need to:\n- Buy sunscreen\n- Book the hotel\n- Rent a car";
+        let (url, _) = serve(move |_| Reply::json(200, &reply(out, "stop")));
+        let e = remote(&url, None);
+        let res = e.rewrite(
+            "for the trip we need to buy sunscreen book the hotel and rent a car",
+            &ctx(RewriteMode::Structured),
+        );
+        assert_eq!(res, Ok(out.into()));
+    }
+
+    #[test]
+    fn client_for_refreshes_when_sidecar_endpoint_changes() {
+        let (url, _) = serve(|_| Reply::json(200, &reply("Hi.", "stop")));
+        let e = remote(&url, None);
+        let ep1 = SidecarEndpoint {
+            base_url: "http://127.0.0.1:10001/v1".into(),
+            api_key: "key-1".into(),
+        };
+        let ep2 = SidecarEndpoint {
+            base_url: "http://127.0.0.1:10002/v1".into(),
+            api_key: "key-2".into(),
+        };
+        let c1 = e.client_for(&ep1).unwrap();
+        assert_eq!(c1.base_url(), ep1.base_url);
+        let c1_cached = e.client_for(&ep1).unwrap();
+        assert_eq!(c1_cached.base_url(), ep1.base_url);
+        let c2 = e.client_for(&ep2).unwrap();
+        assert_eq!(c2.base_url(), ep2.base_url);
+    }
+
+    #[test]
+    fn observe_updates_tokens_per_sec_across_replies() {
+        let (url, _) = serve(|_| Reply::json(200, &reply("Hi.", "stop")));
+        let e = remote(&url, None);
+        let tps = || *e.tokens_per_sec.lock().unwrap();
+        assert_eq!(tps(), INITIAL_TOKENS_PER_SEC);
+        let r = ChatResponse {
+            usage: Some(crate::client::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 200,
+            }),
+            elapsed: Duration::from_millis(1080), // 200 tok / 1.0 s = 200 tok/s
+            ..Default::default()
+        };
+        e.observe(&r);
+        let after_first = (1.0 - SPEED_WEIGHT) * INITIAL_TOKENS_PER_SEC + SPEED_WEIGHT * 200.0;
+        assert!((tps() - after_first).abs() < 1e-6, "{}", tps());
+        e.observe(&r);
+        let after_second = (1.0 - SPEED_WEIGHT) * after_first + SPEED_WEIGHT * 200.0;
+        assert!((tps() - after_second).abs() < 1e-6, "{}", tps());
     }
 }

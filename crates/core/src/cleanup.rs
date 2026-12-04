@@ -845,6 +845,23 @@ mod prepass_tests {
     }
 
     #[test]
+    fn discourse_markers_without_filler_removal_and_contractions() {
+        let opts = PrepassOptions {
+            remove_fillers: false,
+            strip_discourse_markers: true,
+            ..Default::default()
+        };
+        assert_eq!(check("so um we should go", &opts), "Um we should go");
+        assert_eq!(check("um so we should go", &opts), "Um so we should go");
+        assert_eq!(check("okay so the plan is done", &opts), "The plan is done");
+        // Contractions ("what's", "that's") are not in SO_KEEPERS, so leading "So" is stripped,
+        // whereas bare "what" / "that" keep it.
+        assert_eq!(dm("So what's up?"), "What's up?");
+        assert_eq!(dm("So that's why"), "That's why");
+        assert_eq!(dm("So that works"), "So that works");
+    }
+
+    #[test]
     fn contraction_stutters_collapse() {
         assert_eq!(p("it's it's kind of hard"), "It's kind of hard");
         assert_eq!(p("we don't don\u{2019}t know"), "We don't know");

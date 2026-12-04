@@ -43,8 +43,7 @@ const LABELS: [&str; 14] = [
     "here's the rewritten text",
 ];
 
-/// English question openers (as normalized by [`words`]: no apostrophes, contractions
-/// folded by [`fold_contraction`]).
+/// English question openers (matched via [`question_word`], which folds contractions).
 const QUESTION_WORDS: [&str; 17] = [
     "what", "why", "how", "when", "where", "who", "which", "can", "could", "would", "should", "is",
     "are", "do", "does", "did", "will",
@@ -377,51 +376,74 @@ fn check_empty(_: &str, output: &str, _: RewriteMode) -> Result<(), String> {
     }
 }
 
-/// Markup a dictation never needs; `bullets` adds `- ` / `* ` / `• ` list lines.
-fn markup(s: &str, bullets: bool) -> Option<&'static str> {
-    if s.contains('{') || s.contains('}') {
-        return Some("braces");
-    }
-    if s.contains("```") {
-        return Some("code_fence");
-    }
-    s.lines()
-        .map(str::trim)
-        .find_map(|l| line_markup(l, bullets))
+/// Structural markup present in a string (independent flags so one kind in the input never
+/// hides a different kind added in the output).
+#[derive(Default)]
+struct Markup {
+    braces: bool,
+    code_fence: bool,
+    numbered_list: bool,
+    table: bool,
+    heading: bool,
+    bullets: bool,
 }
 
-fn line_markup(l: &str, bullets: bool) -> Option<&'static str> {
-    let numbered = {
-        let digits = l.chars().take_while(char::is_ascii_digit).count();
-        let rest = &l[digits..];
-        (1..=2).contains(&digits) && (rest.starts_with(". ") || rest.starts_with(") "))
-    };
-    if numbered {
-        Some("numbered_list")
-    } else if l.starts_with('|') || l.matches('|').count() >= 2 {
-        Some("table")
-    } else if l.starts_with("# ") || l.starts_with("##") {
-        Some("heading")
-    } else if bullets && (l.starts_with("- ") || l.starts_with("* ") || l.starts_with("• ")) {
-        Some("bullets")
-    } else {
-        None
+impl Markup {
+    fn of(s: &str) -> Self {
+        let mut m = Self {
+            braces: s.contains('{') || s.contains('}'),
+            code_fence: s.contains("```"),
+            ..Self::default()
+        };
+        for l in s.lines().map(str::trim) {
+            m.numbered_list |= is_numbered_line(l);
+            m.table |= l.starts_with('|') || l.matches('|').count() >= 2;
+            m.heading |= l.starts_with("# ") || l.starts_with("##");
+            m.bullets |= is_bullet_line(l);
+        }
+        m
     }
+
+    /// First markup kind present in `self` that is absent from `input`.
+    fn added_over(&self, input: &Self, check_bullets: bool) -> Option<&'static str> {
+        let pairs = [
+            (self.braces && !input.braces, "braces"),
+            (self.code_fence && !input.code_fence, "code_fence"),
+            (self.numbered_list && !input.numbered_list, "numbered_list"),
+            (self.table && !input.table, "table"),
+            (self.heading && !input.heading, "heading"),
+            (check_bullets && self.bullets && !input.bullets, "bullets"),
+        ];
+        pairs
+            .into_iter()
+            .find_map(|(added, name)| added.then_some(name))
+    }
+}
+
+fn is_numbered_line(l: &str) -> bool {
+    let digits = l.chars().take_while(char::is_ascii_digit).count();
+    let rest = &l[digits..];
+    (1..=2).contains(&digits) && (rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+fn strip_bullet(l: &str) -> Option<&str> {
+    l.strip_prefix("- ")
+        .or_else(|| l.strip_prefix("* "))
+        .or_else(|| l.strip_prefix("• "))
+}
+
+fn is_bullet_line(l: &str) -> bool {
+    strip_bullet(l).is_some()
 }
 
 fn check_structure(input: &str, output: &str, mode: RewriteMode) -> Result<(), String> {
-    let bullets = mode == RewriteMode::Clean;
-    match markup(output, bullets) {
-        Some(kind) if markup(input, bullets) != Some(kind) => {
-            return Err(format!("structure_added {kind}"));
-        }
-        _ => {}
+    let inp = Markup::of(input);
+    let out = Markup::of(output);
+    if let Some(kind) = out.added_over(&inp, mode == RewriteMode::Clean) {
+        return Err(format!("structure_added {kind}"));
     }
-    let items = output
-        .lines()
-        .filter(|l| line_markup(l.trim(), true) == Some("bullets"))
-        .count();
-    if items == 0 || markup(input, true) == Some("bullets") {
+    let items = output.lines().filter(|l| is_bullet_line(l.trim())).count();
+    if items == 0 || inp.bullets {
         Ok(())
     } else if items == 1 {
         Err("structure_added single_bullet".into())
@@ -432,28 +454,52 @@ fn check_structure(input: &str, output: &str, mode: RewriteMode) -> Result<(), S
     }
 }
 
+/// Canonical question opener for `w` (folding contractions like `"whats"` -> `"what"` and
+/// `"cant"` -> `"can"`), or `None` if `w` is not a question word.
+fn question_word(w: &str) -> Option<&'static str> {
+    let base = match w {
+        "whats" => "what",
+        "hows" => "how",
+        "wheres" => "where",
+        "whos" => "who",
+        "whens" => "when",
+        "whys" => "why",
+        "isnt" => "is",
+        "arent" => "are",
+        "dont" => "do",
+        "doesnt" => "does",
+        "didnt" => "did",
+        "cant" => "can",
+        "couldnt" => "could",
+        "wouldnt" => "would",
+        "shouldnt" => "should",
+        "wont" => "will",
+        other => other,
+    };
+    QUESTION_WORDS.iter().copied().find(|&q| q == base)
+}
+
 /// Whether the input's first word after fillers is a question word.
 fn opens_with_question_word(input: &str) -> bool {
     let w = words(input);
     without_leading_fillers(&w)
         .first()
-        .is_some_and(|f| QUESTION_WORDS.contains(&f.as_str()))
+        .is_some_and(|f| question_word(f).is_some())
 }
 
 fn check_repeated_items(_: &str, output: &str, _: RewriteMode) -> Result<(), String> {
     let lines: Vec<&str> = output.lines().map(str::trim).collect();
-    let repeated = lines.iter().enumerate().any(|(k, l)| {
-        let Some(item) = l.strip_prefix("- ") else {
+    let prose: HashSet<String> = lines
+        .iter()
+        .filter(|l| strip_bullet(l).is_none())
+        .flat_map(|l| words(l))
+        .collect();
+    let repeated = lines.iter().any(|l| {
+        let Some(item) = strip_bullet(l) else {
             return false;
         };
-        let rest: HashSet<String> = lines
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != k)
-            .flat_map(|(_, o)| words(o))
-            .collect();
         let item = words(item);
-        !item.is_empty() && item.iter().all(|w| rest.contains(w))
+        !item.is_empty() && item.iter().all(|w| prose.contains(w))
     });
     if repeated {
         Err("repeated_items".into())
@@ -571,9 +617,7 @@ fn is_question(input: &str) -> bool {
     if !input.contains('?') {
         return false;
     }
-    let w = words(input);
-    let first = without_leading_fillers(&w).first().map(String::as_str);
-    input.ends_with('?') || first.is_some_and(|f| QUESTION_WORDS.contains(&f))
+    input.ends_with('?') || opens_with_question_word(input)
 }
 
 fn check_question(input: &str, output: &str, _: RewriteMode) -> Result<(), String> {
@@ -587,16 +631,18 @@ fn check_question(input: &str, output: &str, _: RewriteMode) -> Result<(), Strin
 fn check_answer_shape(input: &str, output: &str, _: RewriteMode) -> Result<(), String> {
     let (iw, ow) = (words(input), words(output));
     let iw = without_leading_fillers(&iw);
-    let Some(first) = iw.first().filter(|f| QUESTION_WORDS.contains(&f.as_str())) else {
+    let Some(first) = iw.first().and_then(|f| question_word(f)) else {
         return Ok(());
     };
     let Some(out_first) = without_leading_fillers(&ow).first() else {
         return Ok(());
     };
-    let corrected = QUESTION_WORDS.contains(&out_first.as_str())
-        && iw.iter().take(4).any(|w| w == out_first)
-        && output.contains('?');
-    if out_first == first || corrected {
+    let Some(out_q) = question_word(out_first) else {
+        return Err("answer_shape".into());
+    };
+    let corrected =
+        iw.iter().take(4).any(|w| question_word(w) == Some(out_q)) && output.contains('?');
+    if out_q == first || corrected {
         Ok(())
     } else {
         Err("answer_shape".into())
@@ -631,22 +677,34 @@ fn check_correction(input: &str, output: &str, _: RewriteMode) -> Result<(), Str
     let iw = words(input);
     let ow = words(output);
     let vocab: HashSet<String> = ow.iter().cloned().collect();
+    let has_digits = vocab.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
+    let value_kept = |w: &str| {
+        if is_digits(w) {
+            vocab.contains(w)
+        } else if is_number_word(w) {
+            has_digits || vocab.contains(w)
+        } else {
+            known(w, &vocab)
+        }
+    };
     for phrase in CORRECTION_PHRASES {
         let pw: Vec<String> = phrase.iter().map(|w| (*w).to_string()).collect();
-        let Some(p) = iw.windows(pw.len()).position(|w| w == pw.as_slice()) else {
-            continue;
-        };
-        if p == 0 {
-            continue; // sentence-initial "I mean" is a filler
-        }
-        let corrected = iw[p + pw.len()..]
-            .iter()
-            .find(|w| !RECALL_SKIP.contains(&w.as_str()) && !pw.contains(w));
-        // "I mean" is often just a discourse marker; only a lost value counts for it.
-        let kept_phrase = phrase != ["i", "mean"] && contains_phrase(&ow, &pw);
-        let lost_value = corrected.is_some_and(|w| !known(w, &vocab));
-        if kept_phrase || lost_value {
-            return Err("correction_ignored".into());
+        for (p, win) in iw.windows(pw.len()).enumerate() {
+            if win != pw.as_slice() {
+                continue;
+            }
+            if p == 0 || (phrase == ["i", "mean"] && iw[p - 1] == "what") {
+                continue; // sentence-initial filler or idiomatic "what I mean"
+            }
+            let corrected = iw[p + pw.len()..]
+                .iter()
+                .find(|w| !RECALL_SKIP.contains(&w.as_str()) && !pw.contains(w));
+            // "I mean" is often just a discourse marker; only a lost value counts for it.
+            let kept_phrase = phrase != ["i", "mean"] && contains_phrase(&ow, &pw);
+            let lost_value = corrected.is_some_and(|w| !value_kept(w));
+            if kept_phrase || lost_value {
+                return Err("correction_ignored".into());
+            }
         }
     }
     Ok(())
@@ -661,7 +719,8 @@ fn check_opening(input: &str, output: &str, _: RewriteMode) -> Result<(), String
         return Ok(());
     };
     let vocab: HashSet<String> = iw.into_iter().collect();
-    if GRAMMAR_STARTERS.contains(&first.as_str()) || known(&first, &vocab) {
+    let numeric = (is_digits(&first) || is_number_word(&first)) && has_number(&vocab);
+    if GRAMMAR_STARTERS.contains(&first.as_str()) || known(&first, &vocab) || numeric {
         Ok(())
     } else {
         Err("new_opening".into())
@@ -695,38 +754,13 @@ fn check_lines(input: &str, output: &str, mode: RewriteMode) -> Result<(), Strin
     }
 }
 
-/// Fold common contractions to their question word ("whats" -> "what") and "okay" to "ok".
-fn fold_contraction(w: &str) -> &str {
-    match w {
-        "whats" => "what",
-        "hows" => "how",
-        "wheres" => "where",
-        "whos" => "who",
-        "whens" => "when",
-        "whys" => "why",
-        "isnt" => "is",
-        "arent" => "are",
-        "dont" => "do",
-        "doesnt" => "does",
-        "didnt" => "did",
-        "cant" => "can",
-        "couldnt" => "could",
-        "wouldnt" => "would",
-        "shouldnt" => "should",
-        "wont" => "will",
-        "okay" => "ok",
-        other => other,
-    }
-}
-
-/// Lowercase alphanumeric words (apostrophes dropped, so "don't" is "dont"; contractions of
-/// question words folded; "okay" is "ok").
+/// Lowercase alphanumeric words (apostrophes dropped, so "don't" is "dont"; "okay" is "ok").
 fn words(s: &str) -> Vec<String> {
     norm(s)
         .replace('\'', "")
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| fold_contraction(w).to_string())
+        .map(|w| if w == "okay" { "ok" } else { w }.to_string())
         .collect()
 }
 
@@ -738,11 +772,14 @@ fn is_digits(w: &str) -> bool {
     w.chars().all(|c| c.is_ascii_digit())
 }
 
-/// Whether word `w` counts as present in `vocab`: present, digits (spoken numbers become
-/// digits), or a prefix match of at least 4 chars either way ("thank"/"thanks").
+/// Whether word `w` counts as present in `vocab`: exact match, or (for non-digit words) a
+/// prefix match of at least 4 chars either way ("thank"/"thanks").
 fn known(w: &str, vocab: &HashSet<String>) -> bool {
-    if vocab.contains(w) || is_digits(w) {
+    if vocab.contains(w) {
         return true;
+    }
+    if is_digits(w) {
+        return false;
     }
     let prefix_of = |a: &str, b: &str| a.chars().count() >= MIN_PREFIX && b.starts_with(a);
     vocab.iter().any(|i| prefix_of(i, w) || prefix_of(w, i))
@@ -758,10 +795,7 @@ pub fn input_recall(input: &str, output: &str) -> (f64, usize) {
     let has_digits = out.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
     let kept = content
         .iter()
-        .filter(|w| {
-            let numeric = is_number_word(w) && has_digits;
-            numeric || (!is_digits(w) && known(w, &out)) || out.contains(*w)
-        })
+        .filter(|w| (is_number_word(w) && has_digits) || known(w, &out))
         .count();
     let n = content.len();
     let share = if n == 0 { 1.0 } else { kept as f64 / n as f64 };
@@ -786,9 +820,10 @@ fn check_novel(input: &str, output: &str, _: RewriteMode) -> Result<(), String> 
     if out.is_empty() {
         return Ok(());
     }
+    let has_num = has_number(&vocab);
     let novel = out
         .iter()
-        .filter(|w| !known(w, &vocab) && !(is_number_word(w) && has_number(&vocab)))
+        .filter(|w| !known(w, &vocab) && !((is_number_word(w) || is_digits(w)) && has_num))
         .count();
     let frac = novel as f64 / out.len() as f64;
     if frac > MAX_NOVEL_FRACTION {
@@ -1407,5 +1442,122 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn i_can_is_distinct_from_i_cant() {
+        // "I can ..." after 6+ input words is accepted (not mistaken for "I can't").
+        assert_eq!(
+            check(
+                "so okay um like well basically I can probably finish by Friday",
+                "I can probably finish by Friday.",
+                C
+            ),
+            Ok(())
+        );
+        // "I can't ..." added when the input had "I can ..." is rejected.
+        let all = check_all(
+            "I can help with the project tomorrow",
+            "I can't help with the project tomorrow.",
+            C,
+        );
+        assert!(
+            all.iter().any(|r| r == "answer_prefix \"i can't\""),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn numeric_self_corrections_are_checked() {
+        let all = check_all("Let's meet at 2, no wait, 3", "Let's meet at 2.", C);
+        assert!(all.iter().any(|r| r == "correction_ignored"), "{all:?}");
+        assert_eq!(
+            check(
+                "The dinner reservation is for six, actually make that seven people.",
+                "The dinner reservation is for 7 people.",
+                C
+            ),
+            Ok(())
+        );
+        let all = check_all(
+            "The dinner reservation is for six, actually make that seven people.",
+            "The dinner reservation is for six people.",
+            C,
+        );
+        assert!(all.iter().any(|r| r == "correction_ignored"), "{all:?}");
+    }
+
+    #[test]
+    fn input_braces_do_not_hide_other_added_markup() {
+        let cases = [
+            ("use {name} here", "```\nuse {name} here\n```", C),
+            ("use {name} here", "# Heading\nUse {name} here.", C),
+            ("use {name} here", "| col | val |\nUse {name} here.", C),
+            ("use {name} here", "1. Use {name} here.", C),
+            ("use {name} here", "Use {name} here:\n- a\n- b", C),
+        ];
+        for (i, o, m) in cases {
+            assert_eq!(rule(i, o, m).as_deref(), Some("structure_added"), "{o}");
+        }
+        // Input already having both braces and a bullet does not trigger single_bullet.
+        assert_eq!(
+            check(
+                "use {name} here\n- keep item",
+                "Use {name} here\n- Keep item",
+                S
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn repeated_items_only_checks_against_prose_lines() {
+        // Cross-bullet vocabulary overlap in Structured mode is allowed.
+        assert_eq!(
+            check(
+                "Plan: review email with Alice, review email with Bob, email Alice and Bob",
+                "Plan:\n- Review email with Alice\n- Review email with Bob\n- Email Alice and Bob",
+                S
+            ),
+            Ok(())
+        );
+        // A bullet whose words all come from the prose intro line is still rejected (all bullet
+        // prefixes: "- ", "* ", "• ").
+        for prefix in ["- ", "* ", "• "] {
+            let out = format!(
+                "Respond in JSON with the fields city and age for Maria who is 41.\n\
+                 {prefix}city: Maria\n\
+                 {prefix}age: 41"
+            );
+            let all = check_all(
+                "Respond in JSON with the fields city and age for Maria who is 41",
+                &out,
+                S,
+            );
+            assert!(
+                all.iter().any(|r| r == "repeated_items"),
+                "{prefix:?}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn novel_words_rejects_numeric_answer_when_input_has_no_numbers() {
+        let all = check_all("What is the meaning of life?", "42.", C);
+        assert!(all.iter().any(|r| r.starts_with("novel_words")), "{all:?}");
+    }
+
+    #[test]
+    fn idiomatic_what_i_mean_is_not_a_correction() {
+        assert_eq!(
+            check(
+                "That's not what I mean at all",
+                "That's not what I meant.",
+                C
+            ),
+            Ok(())
+        );
+        let all = check_all("What I mean is we should wait", "We should wait.", C);
+        assert!(!all.iter().any(|r| r == "correction_ignored"), "{all:?}");
     }
 }
