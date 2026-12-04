@@ -6,10 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 aks_whisper is a fully local Wispr Flow alternative: hold a hotkey, speak, and get cleaned-up text pasted into whatever text field has focus. It runs on macOS and Windows and is built in Rust with Tauri v2.
 
-**Phases 0 (spike), 1 (core loop) and 2 (plug-and-play models) are implemented**: a Cargo workspace with `core` (config, model registry, pipeline state machine, cleanup), `audio` (pre-roll mic, energy VAD), `stt` (whisper-rs, OpenAI-compatible remote STT, model detection, GGUF reader), `download` (resumable, sha256-verified model downloads + default catalog), `platform` (key hooks, paste, permissions), `app` (Tauri tray app) and `cli` crates. Before writing code, read:
+**Phases 0 (spike), 1 (core loop) and 2 (plug-and-play models) are implemented; Phase 3 (AI layer) is in progress** (the `llm` crate's chat client and `llama-server` sidecar are built; prompts, guardrails, modes and app wiring are next): a Cargo workspace with `core` (config, model registry, pipeline state machine, cleanup), `audio` (pre-roll mic, energy VAD), `stt` (whisper-rs, OpenAI-compatible remote STT, model detection, GGUF reader), `llm` (OpenAI-compatible chat client, `llama-server` sidecar manager), `download` (resumable, sha256-verified model downloads + default catalog), `platform` (key hooks, paste, permissions), `app` (Tauri tray app) and `cli` crates. Before writing code, read:
 - `context/project-idea.md`: product scope, principles, default models.
 - `context/phases/README.md`: architecture, crate layout, per-OS stack, risks.
-- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`. Phase 1 is built; its notes and the remaining hand-testing are in `context/phases/phase-1-core-loop.md`. Phase 2 is built; its notes are in `context/phases/phase-2-plug-and-play.md` and the shared contracts (types, detection rules, app command/event contract) in `context/phases/phase-2-design.md`.
+- `context/phases/phase-N-*.md`: task checklists and acceptance criteria for each phase. Phase 0 is done except the Windows run; results are in `context/phases/phase-0-results.md`. Phase 1 is built; its notes and the remaining hand-testing are in `context/phases/phase-1-core-loop.md`. Phase 2 is built; its notes are in `context/phases/phase-2-plug-and-play.md` and the shared contracts (types, detection rules, app command/event contract) in `context/phases/phase-2-design.md`. Phase 3's tasks are in `context/phases/phase-3-ai-layer.md` and the client/sidecar contracts in `context/phases/phase-3-design.md`.
 
 When you implement a phase or a major feature, update the matching `context/phases` file with what was built, how, and which files changed. `context/phases/` is gitignored.
 
@@ -19,6 +19,8 @@ When you implement a phase or a major feature, update the matching `context/phas
 - `cargo test -p <crate> <test_name>`: run a single test.
 - `cargo run -p cli --release --features coreml -- transcribe [--wav <file>] [--save <file>] [--repeat N]`: record from the mic (Enter stops) or read a WAV, transcribe, print the text and timings. Other flags: `--model`, `--cpu`, `--language`, `--threads`, `--prompt`, `--no-flash-attn`, `--audio-ctx full|auto|N`, `--profile`. Remote STT instead of a local model: `--url <base> --remote-model <name> [--api-key-env VAR]` (the key is read from the env var, never argv).
 - `cargo run -p cli -- detect <file|folder|url> [--role stt|llm]` / `detect --scan <dir>`: show what model auto-detection makes of an input. `cargo run -p cli -- models <url> [--api-key-env VAR]`: list an OpenAI-compatible endpoint's models.
+- `cargo run -p cli --release -- llm (--gguf <file> [--server <bin>] [--ctx N] [--cpu] | --url <base> [--remote-model M] [--api-key-env VAR]) [--system <text>] [--stream] [--repeat N] [--no-think] <text>`: send one chat to a local `.gguf` (served by the llama-server sidecar) or a remote endpoint; prints the reply, startup time, elapsed, tokens, tok/s and finish_reason. The binary comes from `--server`, `AKS_LLAMA_SERVER`, next to the exe, `PATH`, or (debug builds only) `crates/app/binaries/llama/`.
+- `scripts/fetch-llama-server.sh [macos-arm64|win-vulkan-x64|win-cpu-x64]`: download the pinned, sha256-checked llama.cpp release into `crates/app/binaries/llama/` (gitignored). Bundling it: `cargo tauri build --config crates/app/tauri.llama.conf.json` (ships the folder as the `llama/` resource).
 - Build prerequisite: `cmake` (whisper-rs-sys compiles whisper.cpp).
 - Models live in `models/` (gitignored): `ggml-large-v3-turbo-q5_0.bin` plus `ggml-large-v3-turbo-encoder.mlmodelc/` for Core ML. The first Core ML load spends about 16 s compiling for the Neural Engine.
 - `cargo run -p cli -- eval` (planned): score STT and cleanup against the personal eval set (`context/phases/eval-ongoing.md`).
@@ -31,12 +33,12 @@ When you implement a phase or a major feature, update the matching `context/phas
 
 Pipeline: hotkey down → mic capture with ~300 ms pre-roll → hotkey up → VAD trim → STT → deterministic cleanup → LLM rewrite (optional) → paste into the focused field. **When the LLM times out, errors, or produces output that fails the guardrails, the app pastes the raw transcript instead. LLM failure must never block insertion.**
 
-Crates: `core` (state machine, traits, config, model registry), `audio`, `stt`, `download`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`. Planned: `llm`.
+Crates: `core` (state machine, traits, config, model registry), `audio`, `stt`, `download`, `platform` (`macos.rs` / `windows.rs`), `app` (Tauri), `cli`, `llm` (chat client, sidecar).
 
 Models are registered per role (STT / LLM) in `config.toml` (`[models]`); the app hot-swaps the active STT engine through `aks_stt::load_engine` and rolls the selection back if a load fails. Downloads go to `<OS data dir>/models`. Endpoint API keys live in the OS keychain (service `dev.aks.whisper`, user = model entry id), never in the config.
 
 Key design decisions. Don't undo them without updating `context`:
-- **Pluggable models.** The `SttEngine` and `LlmEngine` traits sit behind auto-detection of the file, folder, or URL the user supplies:
+- **Pluggable models.** The `SttEngine` trait (and the planned `LlmEngine`) sit behind auto-detection of the file, folder, or URL the user supplies:
   - a ggml `.bin` → whisper-rs;
   - a `.gguf` → LLM, picked by `general.architecture`;
   - an ONNX folder → sherpa-onnx;

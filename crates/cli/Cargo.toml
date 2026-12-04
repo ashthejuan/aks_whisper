@@ -18,6 +18,8 @@ cuda = ["aks-stt/cuda"]
 aks-core = { path = "../core" }
 aks-audio = { path = "../audio" }
 aks-stt = { path = "../stt" }
+aks-llm = { path = "../llm" }
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
+serde_json = "1"
 tracing-subscriber.workspace = true

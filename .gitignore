@@ -24,3 +24,6 @@ eval/audio/
 # Local agent skills
 .agents/
 skills-lock.json
+
+# llama.cpp binaries fetched by scripts/fetch-llama-server.sh
+crates/app/binaries/

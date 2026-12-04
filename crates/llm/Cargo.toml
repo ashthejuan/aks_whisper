@@ -1,0 +1,36 @@
+[package]
+name = "aks-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aks_llm"
+
+# Test double for the sidecar tests: speaks just enough of llama-server's CLI and HTTP API.
+[[bin]]
+name = "aks-fake-llama-server"
+path = "src/bin/fake_llama_server.rs"
+test = false
+doc = false
+
+[dependencies]
+aks-core = { path = "../core" }
+anyhow.workspace = true
+tracing.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
