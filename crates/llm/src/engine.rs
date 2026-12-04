@@ -676,7 +676,10 @@ mod tests {
         assert!(matches!(r, Err(Fallback::Unavailable(_))), "{r:?}");
         // A dictation too long to fit the budget skips before starting the sidecar.
         let long = "word ".repeat(200);
-        assert_eq!(e.rewrite(&long, &ctx(RewriteMode::Clean)), Err(Fallback::Timeout));
+        assert_eq!(
+            e.rewrite(&long, &ctx(RewriteMode::Clean)),
+            Err(Fallback::Timeout)
+        );
     }
 
     #[test]
@@ -693,12 +696,8 @@ mod tests {
 
     #[test]
     fn rewrite_traced_keeps_sanitized_output_on_guard_rejection() {
-        let (url, _) = serve(|_| {
-            Reply::json(
-                200,
-                &reply("<think>hmm</think>Sure! Paris.", "stop"),
-            )
-        });
+        let (url, _) =
+            serve(|_| Reply::json(200, &reply("<think>hmm</think>Sure! Paris.", "stop")));
         let e = remote(&url, None);
         let t = e.rewrite_traced("what's the capital of France?", &ctx(RewriteMode::Clean));
         assert_eq!(t.output.as_deref(), Some("Sure! Paris."));
