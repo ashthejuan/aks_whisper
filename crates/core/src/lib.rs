@@ -4,15 +4,17 @@ pub mod cleanup;
 pub mod config;
 pub mod endpoint;
 pub mod hotkey;
+pub mod llm;
 pub mod models;
 pub mod pipeline;
 
-pub use cleanup::clean_transcript;
+pub use cleanup::{PrepassOptions, Replacement, clean_transcript, prepass};
 pub use config::{
     AudioConfig, Config, HotkeyConfig, HotkeyMode, InsertMethod, InsertionConfig, PipelineConfig,
     SttConfig, UiConfig,
 };
 pub use hotkey::{ModifierKey, Trigger};
+pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode};
 pub use models::{
     ModelBackend, ModelDescriptor, ModelEntry, ModelRole, ModelsConfig, new_model_id,
 };

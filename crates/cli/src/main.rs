@@ -27,11 +27,14 @@ enum Command {
     Models(ModelsArgs),
     /// Send one chat request to a local `.gguf` (via llama-server) or a remote endpoint.
     Llm(LlmArgs),
+    /// Pre-pass and LLM-rewrite dictated text (or a file of cases), printing each step.
+    Rewrite(RewriteArgs),
 }
 
+/// Where LLM requests go: a local `.gguf` served by a sidecar, or a remote endpoint.
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["gguf", "url"])))]
-struct LlmArgs {
+struct LlmSource {
     /// Local `.gguf` model, served by a `llama-server` sidecar.
     #[arg(long)]
     gguf: Option<PathBuf>,
@@ -53,6 +56,75 @@ struct LlmArgs {
     /// Name of an environment variable holding the API key.
     #[arg(long, requires = "url")]
     api_key_env: Option<String>,
+}
+
+/// A started sidecar and its lease, kept alive while in use; stopped on drop.
+struct RunningSidecar {
+    sidecar: aks_llm::Sidecar,
+    lease: Option<aks_llm::Lease>,
+}
+
+impl Drop for RunningSidecar {
+    fn drop(&mut self) {
+        self.lease = None;
+        self.sidecar.stop();
+    }
+}
+
+impl LlmSource {
+    /// The model name used for prompt tweaks: the `.gguf` file name or the remote model.
+    fn model_hint(&self) -> Option<String> {
+        match &self.gguf {
+            Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            None => self.remote_model.clone(),
+        }
+    }
+
+    /// Start the sidecar for `--gguf` and wait until it is ready, printing the startup time.
+    fn start_sidecar(&self, model: &std::path::Path) -> Result<RunningSidecar> {
+        let binary = self
+            .server
+            .clone()
+            .or_else(|| aks_llm::find_llama_server(&[]))
+            .with_context(|| {
+                "llama-server not found. Run scripts/fetch-llama-server.sh, set AKS_LLAMA_SERVER \
+                 to a llama-server binary, or pass --server <path>"
+            })?;
+        let mut cfg = aks_llm::SidecarConfig::new(binary, model.to_path_buf());
+        if let Some(ctx) = self.ctx {
+            cfg.ctx_size = ctx;
+        }
+        if self.cpu {
+            cfg.gpu_layers = Some(0);
+        }
+        let sidecar = aks_llm::Sidecar::new(cfg);
+        let t = Instant::now();
+        let lease = sidecar.acquire().map_err(|e| {
+            let tail = e.log_tail().map(|t| format!("\n{t}")).unwrap_or_default();
+            anyhow!("{e}{tail}")
+        })?;
+        eprintln!("startup: {:.2} s", t.elapsed().as_secs_f64());
+        Ok(RunningSidecar {
+            sidecar,
+            lease: Some(lease),
+        })
+    }
+
+    /// Client settings for `--url`.
+    fn remote_endpoint(&self, timeout: Duration) -> Result<aks_llm::LlmEndpoint> {
+        Ok(aks_llm::LlmEndpoint {
+            base_url: self.url.clone().unwrap_or_default(),
+            model: self.remote_model.clone(),
+            api_key: read_key(self.api_key_env.as_deref())?,
+            timeout,
+        })
+    }
+}
+
+#[derive(clap::Args)]
+struct LlmArgs {
+    #[command(flatten)]
+    source: LlmSource,
     /// System prompt.
     #[arg(
         long,
@@ -80,7 +152,7 @@ struct LlmArgs {
 }
 
 fn run_llm(args: LlmArgs) -> Result<()> {
-    use aks_llm::{ChatMessage, ChatRequest, LlmEndpoint, OpenAiLlmClient, Sidecar, SidecarConfig};
+    use aks_llm::{ChatMessage, ChatRequest, OpenAiLlmClient};
     use std::io::Write;
 
     if !(args.timeout_secs.is_finite() && args.timeout_secs > 0.0) {
@@ -90,42 +162,15 @@ fn run_llm(args: LlmArgs) -> Result<()> {
         .map_err(|_| anyhow!("--timeout-secs is too large"))?;
 
     // Keep the sidecar (and its lease) alive for the whole run.
-    let mut sidecar = None;
-    let mut lease = None;
-    let endpoint = if let Some(model) = &args.gguf {
-        let binary = args
-            .server
-            .clone()
-            .or_else(|| aks_llm::find_llama_server(&[]))
-            .with_context(|| {
-                "llama-server not found. Run scripts/fetch-llama-server.sh, set AKS_LLAMA_SERVER \
-                 to a llama-server binary, or pass --server <path>"
-            })?;
-        let mut cfg = SidecarConfig::new(binary, model.clone());
-        if let Some(ctx) = args.ctx {
-            cfg.ctx_size = ctx;
+    let mut running = None;
+    let endpoint = match &args.source.gguf {
+        Some(model) => {
+            let r = args.source.start_sidecar(model)?;
+            let ep = r.lease.as_ref().map(|l| l.llm_endpoint(timeout));
+            running = Some(r);
+            ep.context("sidecar lease missing")?
         }
-        if args.cpu {
-            cfg.gpu_layers = Some(0);
-        }
-        let sc = Sidecar::new(cfg);
-        let t = Instant::now();
-        let l = sc.acquire().map_err(|e| {
-            let tail = e.log_tail().map(|t| format!("\n{t}")).unwrap_or_default();
-            anyhow::anyhow!("{e}{tail}")
-        })?;
-        eprintln!("startup: {:.2} s", t.elapsed().as_secs_f64());
-        let ep = l.llm_endpoint(timeout);
-        lease = Some(l);
-        sidecar = Some(sc);
-        ep
-    } else {
-        LlmEndpoint {
-            base_url: args.url.clone().unwrap_or_default(),
-            model: args.remote_model.clone(),
-            api_key: read_key(args.api_key_env.as_deref())?,
-            timeout,
-        }
+        None => args.source.remote_endpoint(timeout)?,
     };
     let client = OpenAiLlmClient::new(endpoint)?;
 
@@ -163,7 +208,7 @@ fn run_llm(args: LlmArgs) -> Result<()> {
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                result = Err(anyhow::anyhow!("request {i} failed: {e}"));
+                result = Err(anyhow!("request {i} failed: {e}"));
                 break;
             }
         };
@@ -187,11 +232,122 @@ fn run_llm(args: LlmArgs) -> Result<()> {
             eprintln!("warning: reasoning leaked ({} chars)", r.chars().count());
         }
     }
-    drop(lease);
-    if let Some(sc) = sidecar {
-        sc.stop();
-    }
+    drop(running);
     result
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModeArg {
+    Raw,
+    Clean,
+    Structured,
+}
+
+impl From<ModeArg> for aks_core::RewriteMode {
+    fn from(m: ModeArg) -> Self {
+        match m {
+            ModeArg::Raw => Self::Raw,
+            ModeArg::Clean => Self::Clean,
+            ModeArg::Structured => Self::Structured,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("input").required(true).args(["file", "text"])))]
+struct RewriteArgs {
+    #[command(flatten)]
+    source: LlmSource,
+    /// Rewrite mode.
+    #[arg(long, value_enum, default_value = "clean")]
+    mode: ModeArg,
+    /// Time budget per rewrite (sidecar wait + request).
+    #[arg(long, default_value_t = 2000)]
+    budget_ms: u64,
+    /// Read cases from this file, one per line (blank lines and `#` comments skipped). A
+    /// leading `kind|checks|` annotation (the eval-set format) is ignored.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// The text to rewrite.
+    text: Option<String>,
+}
+
+/// The cases to rewrite: `--file` lines (annotation stripped) or the single text argument.
+fn rewrite_inputs(args: &RewriteArgs) -> Result<Vec<String>> {
+    let Some(path) = &args.file else {
+        return Ok(args.text.clone().into_iter().collect());
+    };
+    let body =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(body.lines().filter_map(case_text).collect())
+}
+
+/// Case kinds of the eval-set annotation (`kind|checks|text`).
+const CASE_KINDS: [&str; 5] = ["q", "instr", "fix", "plain", "list"];
+
+/// The text of one case-file line, or `None` for blanks and comments. `kind|checks|text`
+/// lines with a known kind yield `text` (which may itself contain `|`); any other line is
+/// the text as is.
+fn case_text(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let text = match line.splitn(3, '|').collect::<Vec<_>>().as_slice() {
+        [kind, _, text] if CASE_KINDS.contains(&kind.trim()) => text.trim(),
+        _ => line,
+    };
+    Some(text.to_string())
+}
+
+fn run_rewrite(args: RewriteArgs) -> Result<()> {
+    use aks_core::{PrepassOptions, RewriteCtx};
+    use aks_llm::{OpenAiLlmClient, RewriteEngine};
+
+    let inputs = rewrite_inputs(&args)?;
+    let hint = args.source.model_hint();
+    let mut running = None;
+    let engine = match &args.source.gguf {
+        Some(model) => {
+            let r = args.source.start_sidecar(model)?;
+            let e = RewriteEngine::sidecar(r.sidecar.clone(), hint);
+            running = Some(r);
+            e
+        }
+        None => {
+            let ep = args.source.remote_endpoint(Duration::from_secs(30))?;
+            RewriteEngine::remote(OpenAiLlmClient::new(ep)?, hint)
+        }
+    };
+    let ctx = RewriteCtx {
+        mode: args.mode.into(),
+        budget: Duration::from_millis(args.budget_ms),
+        ..Default::default()
+    };
+    let opts = PrepassOptions::default();
+    let mut fallbacks = 0;
+    for input in &inputs {
+        let pre = aks_core::prepass(input, &opts);
+        let t = Instant::now();
+        let trace = engine.rewrite_traced(&pre, &ctx);
+        let elapsed = ms(t.elapsed());
+        println!("input:   {input}");
+        println!("prepass: {pre}");
+        if trace.sent != pre {
+            println!("sent:    {}", trace.sent);
+        }
+        match trace.result {
+            Ok(out) => println!("output:  {out}"),
+            Err(f) => {
+                fallbacks += 1;
+                println!("output:  FALLBACK({f})");
+            }
+        }
+        println!("time:    {elapsed:.0} ms\n");
+    }
+    println!("{} cases, {fallbacks} fallbacks", inputs.len());
+    drop(running);
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -578,6 +734,7 @@ fn main() -> Result<()> {
         Command::Detect(args) => run_detect(args),
         Command::Models(args) => run_models(args),
         Command::Llm(args) => run_llm(args),
+        Command::Rewrite(args) => run_rewrite(args),
     }
 }
 
@@ -616,6 +773,26 @@ mod tests {
         assert_eq!(parse_audio_ctx("auto"), Ok(AudioCtx::Auto));
         assert_eq!(parse_audio_ctx("768"), Ok(AudioCtx::Frames(768)));
         assert!(parse_audio_ctx("0").is_err() && parse_audio_ctx("x").is_err());
+    }
+
+    #[test]
+    fn case_lines() {
+        assert_eq!(case_text("  "), None);
+        assert_eq!(case_text("# comment"), None);
+        assert_eq!(case_text("hello there").as_deref(), Some("hello there"));
+        assert_eq!(
+            case_text("q|-paris| what's up?").as_deref(),
+            Some("what's up?")
+        );
+        assert_eq!(case_text("a|b").as_deref(), Some("a|b"));
+        assert_eq!(
+            case_text("pipe a | b | c into d").as_deref(),
+            Some("pipe a | b | c into d")
+        );
+        assert_eq!(
+            case_text("plain|+x| use a | b").as_deref(),
+            Some("use a | b")
+        );
     }
 
     #[test]
