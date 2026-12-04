@@ -88,7 +88,10 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]

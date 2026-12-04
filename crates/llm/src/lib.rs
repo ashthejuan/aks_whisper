@@ -1,9 +1,15 @@
-//! Language-model layer for aks_whisper: an OpenAI-compatible chat client.
+//! Language-model layer for aks_whisper: an OpenAI-compatible chat client and the manager
+//! for the bundled `llama-server` sidecar.
 //!
 //! Nothing here links llama.cpp (it would clash with whisper-rs's ggml); local models are
-//! served by a separate `llama-server` process and reached through [`OpenAiLlmClient`].
+//! served by a separate `llama-server` process ([`Sidecar`]) and reached through
+//! [`OpenAiLlmClient`].
 
 pub mod client;
+#[cfg(windows)]
+mod job_windows;
+pub mod locate;
+pub mod sidecar;
 
 #[cfg(test)]
 mod test_server;
@@ -11,3 +17,5 @@ mod test_server;
 pub use client::{
     ChatMessage, ChatRequest, ChatResponse, LlmEndpoint, LlmError, OpenAiLlmClient, Role, Usage,
 };
+pub use locate::{find_llama_server, server_file_name};
+pub use sidecar::{Lease, Sidecar, SidecarConfig, SidecarEndpoint, SidecarError, SidecarStatus};
