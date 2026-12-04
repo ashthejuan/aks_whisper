@@ -101,6 +101,10 @@ pub struct PrepassOptions {
     /// know" / "I mean", repeats, "i" -> "I") are skipped; spacing, sentence-start
     /// capitalization and the dictionary still apply.
     pub english: bool,
+    /// Also drop sentence-initial discourse markers ("okay so", "ok so", "yeah so",
+    /// "alright so", "so", "well,", "basically"), English only. Off by default: the LLM
+    /// engine turns it on for the text it sends, the raw fallback keeps them.
+    pub strip_discourse_markers: bool,
     /// Personal dictionary, applied after fillers and repeats but before case fixing.
     pub dictionary: Vec<Replacement>,
 }
@@ -110,6 +114,7 @@ impl Default for PrepassOptions {
         Self {
             remove_fillers: true,
             english: true,
+            strip_discourse_markers: false,
             dictionary: Vec::new(),
         }
     }
@@ -131,7 +136,30 @@ const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "er", "erm", "ah", "hmm", "
 /// other doubled word ("is is", "really really", "Bora Bora", "five five") is kept.
 const STUTTER_WORDS: &[&str] = &[
     "the", "a", "an", "to", "of", "and", "or", "but", "i", "we", "you", "he", "she", "it", "they",
-    "in", "on", "at", "for", "with", "my", "our", "your",
+    "in", "on", "at", "for", "with", "my", "our", "your", "it's", "i'm", "i've", "i'll", "i'd",
+    "we're", "we've", "we'll", "you're", "they're", "that's", "there's", "he's", "she's", "don't",
+    "doesn't", "didn't", "isn't", "aren't", "wasn't", "can't", "won't", "let's", "what's",
+];
+
+/// Sentence-initial discourse markers dropped by
+/// [`PrepassOptions::strip_discourse_markers`] (lowercase word sequences; commas between and
+/// after the words go with them).
+const DISCOURSE_MARKERS: &[&[&str]] = &[
+    &["okay", "so"],
+    &["ok", "so"],
+    &["yeah", "so"],
+    &["alright", "so"],
+    &["all", "right", "so"],
+    &["so"],
+    &["well"],
+    &["basically"],
+];
+
+/// Words after which a sentence-initial "so" (without a comma) carries meaning: "So far",
+/// "So what?", "So much for that", "So do I".
+const SO_KEEPERS: &[&str] = &[
+    "far", "much", "many", "long", "what", "few", "little", "be", "do", "did", "does", "is", "was",
+    "am", "are", "that", "too", "sorry", "good", "cool", "true",
 ];
 
 /// Words after which a `.` does not end a sentence.
@@ -181,6 +209,9 @@ pub fn prepass(text: &str, opts: &PrepassOptions) -> String {
     if opts.english {
         if opts.remove_fillers {
             toks = remove_fillers(toks);
+        }
+        if opts.strip_discourse_markers {
+            toks = strip_discourse(toks);
         }
         toks = collapse_repeats(toks);
     }
@@ -309,14 +340,73 @@ fn drop_filler(toks: &[Tok], after: usize, out: &mut Vec<Tok>) -> usize {
     after + commas
 }
 
+/// Drop discourse markers at the text start and after `.`, `!`, `?`, repeatedly ("Okay so
+/// basically the plan" -> "the plan"; case is fixed later).
+fn strip_discourse(toks: Vec<Tok>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if at_clause_start(&out)
+            && let Some(n) = DISCOURSE_MARKERS
+                .iter()
+                .filter_map(|m| marker_len(&toks, i, m))
+                .max()
+        {
+            i += n;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Tokens taken by `marker` at `i` (with commas between and after), if it is a droppable
+/// marker there: a word must follow, "well" needs a comma, and a bare "so" keeps its
+/// meaning before [`SO_KEEPERS`].
+fn marker_len(toks: &[Tok], i: usize, marker: &[&str]) -> Option<usize> {
+    let skip_commas = |mut j: usize| {
+        while toks.get(j) == Some(&Tok::Punct(',')) {
+            j += 1;
+        }
+        j
+    };
+    let mut j = i;
+    for (k, w) in marker.iter().enumerate() {
+        if k > 0 {
+            j = skip_commas(j);
+        }
+        if !toks.get(j)?.is_word(w) {
+            return None;
+        }
+        j += 1;
+    }
+    let comma = toks.get(j) == Some(&Tok::Punct(','));
+    let end = skip_commas(j);
+    let Some(Tok::Word(next)) = toks.get(end) else {
+        return None;
+    };
+    let next = next.to_lowercase();
+    match marker {
+        ["well"] if !comma => None,
+        ["so"] if !comma && SO_KEEPERS.contains(&next.as_str()) => None,
+        _ => Some(end - i),
+    }
+}
+
+/// Lowercase with curly apostrophes made straight, for repeat matching.
+fn fold(w: &str) -> String {
+    w.to_lowercase().replace('\u{2019}', "'")
+}
+
 /// Collapse immediate repeats of [`STUTTER_WORDS`] ("the the" -> "the"), keeping the first.
 fn collapse_repeats(toks: Vec<Tok>) -> Vec<Tok> {
     let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
     for tok in toks {
         let repeat = match (out.last(), &tok) {
             (Some(Tok::Word(prev)), Tok::Word(cur)) => {
-                let cur = cur.to_lowercase();
-                prev.to_lowercase() == cur && STUTTER_WORDS.contains(&cur.as_str())
+                let cur = fold(cur);
+                fold(prev) == cur && STUTTER_WORDS.contains(&cur.as_str())
             }
             _ => false,
         };
@@ -696,6 +786,71 @@ mod prepass_tests {
         assert_eq!(p("it's, I mean, fine"), "It's, I mean, fine");
     }
 
+    fn dm(s: &str) -> String {
+        let opts = PrepassOptions {
+            strip_discourse_markers: true,
+            ..Default::default()
+        };
+        check(s, &opts)
+    }
+
+    #[test]
+    fn discourse_markers_stripped_at_sentence_start() {
+        assert_eq!(dm("okay so basically the plan is done"), "The plan is done");
+        assert_eq!(dm("Ok, so we ship it."), "We ship it.");
+        assert_eq!(
+            dm("yeah so the the main issue is speed"),
+            "The main issue is speed"
+        );
+        assert_eq!(
+            dm("alright so let's go. so I think it works"),
+            "Let's go. I think it works"
+        );
+        assert_eq!(dm("all right, so here we are"), "Here we are");
+        assert_eq!(dm("Well, I'm sorry I missed it"), "I'm sorry I missed it");
+        assert_eq!(dm("basically, it's broken"), "It's broken");
+        assert_eq!(
+            dm("um so what's the capital of France?"),
+            "What's the capital of France?"
+        );
+        assert_eq!(dm("So, what do you think?"), "What do you think?");
+    }
+
+    #[test]
+    fn discourse_markers_kept_when_meaningful() {
+        // Default options: off.
+        assert_eq!(p("so the plan is done"), "So the plan is done");
+        for keep in [
+            "So far so good",
+            "So what?",
+            "So much for that",
+            "So do I",
+            "Well done",
+            "Well I think so",
+            "So.",
+            "Okay.",
+            "I think so we should go",
+            "It was okay so we left",
+            "Yeah, I'll be there",
+        ] {
+            assert_eq!(dm(keep), keep, "{keep}");
+        }
+        // Non-English text is untouched.
+        let opts = PrepassOptions {
+            strip_discourse_markers: true,
+            english: false,
+            ..Default::default()
+        };
+        assert_eq!(check("so bueno", &opts), "So bueno");
+    }
+
+    #[test]
+    fn contraction_stutters_collapse() {
+        assert_eq!(p("it's it's kind of hard"), "It's kind of hard");
+        assert_eq!(p("we don't don\u{2019}t know"), "We don't know");
+        assert_eq!(p("That's that's it"), "That's it");
+    }
+
     #[test]
     fn stutters_collapse() {
         assert_eq!(p("the the cat"), "The cat");
@@ -941,6 +1096,7 @@ mod prepass_tests {
         let opts = PrepassOptions {
             remove_fillers: false,
             english: false,
+            strip_discourse_markers: true,
             dictionary: vec![Replacement {
                 from: "a".into(),
                 to: "b".into(),
@@ -950,6 +1106,6 @@ mod prepass_tests {
         assert_eq!(serde_json::from_str::<PrepassOptions>(&json).unwrap(), opts);
         let d: PrepassOptions = serde_json::from_str("{}").unwrap();
         assert_eq!(d, PrepassOptions::default());
-        assert!(d.remove_fillers && d.english);
+        assert!(d.remove_fillers && d.english && !d.strip_discourse_markers);
     }
 }
