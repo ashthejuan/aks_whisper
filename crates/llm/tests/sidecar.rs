@@ -544,6 +544,39 @@ fn lease_outliving_stop_just_fails_requests() {
     assert_eq!(sidecar.status(), SidecarStatus::Stopped);
 }
 
+/// `RewriteEngine` over the fake sidecar: thinking is disabled per request, and a start that
+/// can't finish within the budget is a timeout.
+#[test]
+fn rewrite_engine_over_the_sidecar_disables_thinking() {
+    use aks_core::{Fallback, LlmEngine, RewriteCtx};
+    let fx = Fixture::new();
+    let engine = aks_llm::RewriteEngine::sidecar(fx.sidecar("ok"), Some("Qwen3-1.7B".into()));
+    // Plenty of budget: the first call includes the fake's start.
+    let ctx = RewriteCtx {
+        budget: Duration::from_secs(10),
+        ..Default::default()
+    };
+    // The fake prefixes `THINKING ` unless `enable_thinking: false` was sent.
+    assert_eq!(
+        engine.rewrite("Hello there.", &ctx).unwrap(),
+        "Hello there."
+    );
+    // A start that can't finish within the budget is a timeout, not an error.
+    let slow_sidecar = Sidecar::new(fx.config_loading("ok", 5_000));
+    let slow = aks_llm::RewriteEngine::sidecar(slow_sidecar.clone(), None);
+    let short = RewriteCtx {
+        budget: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let t = Instant::now();
+    assert_eq!(slow.rewrite("Hello there.", &short), Err(Fallback::Timeout));
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // Don't leave the still-starting fake behind when the test binary exits.
+    assert!(wait_until(Duration::from_secs(2), || fx.pids().len() >= 2));
+    slow_sidecar.stop();
+    assert!(gone(fx.last_pid()));
+}
+
 /// Starts the real `llama-server` with the default model. Run with
 /// `AKS_LLAMA_SERVER=<path> cargo test -p aks-llm --release -- --ignored --nocapture`.
 #[test]

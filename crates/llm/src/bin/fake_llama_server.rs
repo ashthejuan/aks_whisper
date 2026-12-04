@@ -5,7 +5,9 @@
 //!
 //! - `ok` (default): `/health` answers 503 while "loading" (300 ms, or `--fake-load-ms`),
 //!   then 200; `GET /v1/models` lists one model; `POST /v1/chat/completions` replies
-//!   `echo: <last user message>`.
+//!   `echo: <last user message>`, except that a message holding `<transcript>X</transcript>`
+//!   (a rewrite request) is answered with `X`, prefixed with `THINKING ` unless the request
+//!   sets `chat_template_kwargs.enable_thinking` to false.
 //! - `crash`: prints a line to stderr and exits 1 at once.
 //! - `hang`: `/health` stays 503 forever.
 //! - `die_after_ready`: like `ok`, then exits 500 ms after becoming healthy.
@@ -248,6 +250,13 @@ fn authorized(head: &str, key: &str) -> bool {
         .any(|v| v.trim() == expected)
 }
 
+/// The text between `<transcript>` tags, if any.
+fn transcript(msg: &str) -> Option<&str> {
+    let start = msg.find("<transcript>")? + "<transcript>".len();
+    let end = msg[start..].find("</transcript>")? + start;
+    Some(&msg[start..end])
+}
+
 fn completion(body: &[u8]) -> String {
     let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let last_user = req["messages"]
@@ -255,11 +264,16 @@ fn completion(body: &[u8]) -> String {
         .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
         .and_then(|m| m["content"].as_str())
         .unwrap_or("");
+    let content = match transcript(last_user) {
+        Some(t) if req["chat_template_kwargs"]["enable_thinking"] == false => t.to_string(),
+        Some(t) => format!("THINKING {t}"),
+        None => format!("echo: {last_user}"),
+    };
     serde_json::json!({
         "model": "fake",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": format!("echo: {last_user}")},
+            "message": {"role": "assistant", "content": content},
             "finish_reason": "stop"
         }],
         "usage": {"prompt_tokens": 3, "completion_tokens": 2}
