@@ -824,9 +824,11 @@ version = "0.1.0"
 dependencies = [
  "aks-audio",
  "aks-core",
+ "aks-llm",
  "aks-stt",
  "anyhow",
  "clap",
+ "serde_json",
  "tracing-subscriber",
 ]
 
