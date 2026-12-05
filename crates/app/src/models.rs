@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::app::{AppState, ModelGen, lock};
 use crate::settings::{self, DEV_DEFAULT_ID};
-use crate::{model, secrets};
+use crate::{llm, model, secrets};
 
 /// App event sent (no payload) to all windows whenever the registry changes.
 pub const MODELS_CHANGED: &str = "models-changed";
@@ -325,9 +325,24 @@ pub fn force_applies(force: Force<'_>, after: Option<&ModelEntry>, g: &ModelGen)
     }
 }
 
+/// Whether `force` makes the rewrite engine rebuild: `after` is the resulting active LLM
+/// entry, `running` the id of the entry whose engine the pipeline has.
+pub fn force_llm_applies(
+    force: Force<'_>,
+    after: Option<&ModelEntry>,
+    running: Option<&str>,
+) -> bool {
+    let is_after = |id: &str| after.is_some_and(|e| e.id == id);
+    match force {
+        Force::No => false,
+        Force::IfActive(id) => is_after(id),
+        Force::IfNotRunning(id) => is_after(id) && running != Some(id),
+    }
+}
+
 /// Mutate the registry with `f`, save the config, notify windows and hot-swap when the
-/// effective speech model changed (or `force` applies; evaluated under the same locks).
-/// Blocking.
+/// effective speech or rewrite model changed (or `force` applies; evaluated under the same
+/// locks). Blocking.
 pub fn update_registry<R>(
     app: &AppHandle,
     force: Force<'_>,
@@ -336,21 +351,31 @@ pub fn update_registry<R>(
     let st = state(app)?;
     let _apply = lock(&st.apply_lock);
     let dev = st.dev_model.as_deref();
-    let (out, changed, reload) = {
+    let (out, changed, reload, rebuild_llm) = {
         let mut cfg = lock(&st.config);
         let mut next = cfg.clone();
         let out = f(&mut next.models)?;
         let changed = next != *cfg;
         let after = settings::effective_stt(&next, dev);
         let forced = force_applies(force, after.as_ref(), &lock(&st.model_gen));
-        let reload = settings::diff(&cfg, &next, dev).model || forced;
+        let diff = settings::diff(&cfg, &next, dev);
+        let reload = diff.model || forced;
+        let running_llm = st.llm.running_id();
+        let llm_after = next.models.active(ModelRole::Llm);
+        let rebuild_llm = diff.llm || force_llm_applies(force, llm_after, running_llm.as_deref());
         if changed {
             if let Some(path) = &st.config_path {
                 next.save(path).map_err(|e| format!("{e:#}"))?;
             }
             *cfg = next.clone();
         }
-        (out, changed, reload.then_some((after, next.stt.use_gpu)))
+        let llm_cfg = rebuild_llm.then(|| next.clone());
+        (
+            out,
+            changed,
+            reload.then_some((after, next.stt.use_gpu)),
+            llm_cfg,
+        )
     };
     if changed {
         emit_changed(app);
@@ -358,6 +383,11 @@ pub fn update_registry<R>(
     if let Some((target, use_gpu)) = reload {
         tracing::info!(target = ?target.as_ref().map(|e| &e.name), "speech model changed; reloading");
         model::load_in_background(app, target, use_gpu);
+    }
+    if let Some(cfg) = rebuild_llm {
+        let target = cfg.models.active(ModelRole::Llm).map(|e| e.name.clone());
+        tracing::info!(?target, "rewrite model changed; rebuilding");
+        llm::apply(app, &cfg);
     }
     Ok(out)
 }
@@ -488,13 +518,13 @@ pub fn remove(
 }
 
 /// Make `id` the active model for `role` (`None` or `"dev-default"` clears it). Selecting
-/// the speech model that is already selected but not running (its load failed) retries the
-/// load. Blocking.
+/// the model that is already selected but not running (its load failed) retries the load.
+/// Blocking.
 pub fn set_active(app: &AppHandle, role: ModelRole, id: Option<String>) -> Result<(), String> {
     let id = id.filter(|i| i != DEV_DEFAULT_ID);
-    let force = match (&id, role) {
-        (Some(id), ModelRole::Stt) => Force::IfNotRunning(id),
-        _ => Force::No,
+    let force = match &id {
+        Some(id) => Force::IfNotRunning(id),
+        None => Force::No,
     };
     update_registry(app, force, |m| {
         m.set_active(role, id.as_deref()).map_err(|e| e.to_string())
@@ -805,6 +835,36 @@ mod tests {
     }
 
     #[test]
+    fn llm_force_rules() {
+        let a = entry("/a.gguf");
+        assert!(!force_llm_applies(Force::No, Some(&a), None));
+        assert!(force_llm_applies(
+            Force::IfActive(&a.id),
+            Some(&a),
+            Some(&a.id)
+        ));
+        assert!(!force_llm_applies(Force::IfActive("m-x"), Some(&a), None));
+        assert!(!force_llm_applies(Force::IfActive(&a.id), None, None));
+        // Active but no engine for it (its build failed): retry.
+        assert!(force_llm_applies(
+            Force::IfNotRunning(&a.id),
+            Some(&a),
+            None
+        ));
+        assert!(force_llm_applies(
+            Force::IfNotRunning(&a.id),
+            Some(&a),
+            Some("m-old")
+        ));
+        // Its engine runs: nothing to do.
+        assert!(!force_llm_applies(
+            Force::IfNotRunning(&a.id),
+            Some(&a),
+            Some(&a.id)
+        ));
+    }
+
+    #[test]
     fn rollback_rules() {
         let mut m = ModelsConfig::default();
         let a = register(&mut m, ModelRole::Stt, entry("/a.bin"), true);
@@ -847,7 +907,7 @@ mod tests {
             (before.id.as_str(), before.backend, before.source.as_str())
         );
         assert!(!needs_redetect(&e));
-        assert!(!crate::settings::stt_changed(Some(&before), Some(&e)));
+        assert!(!crate::settings::entry_changed(Some(&before), Some(&e)));
         d.info = None;
         d.name = String::new();
         apply_detection(&mut e, &d);

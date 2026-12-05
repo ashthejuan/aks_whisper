@@ -31,6 +31,10 @@ pub struct Changes {
     pub hotkey: bool,
     /// Rebuild the VAD (its settings depend on sound cues).
     pub vad: bool,
+    /// Rebuild the LLM rewrite engine (active LLM entry, sidecar or pre-pass settings).
+    pub llm: bool,
+    /// The rewrite mode changed (update the tray checks).
+    pub mode: bool,
 }
 
 /// Id shown for the in-memory dev-default model (never persisted).
@@ -67,9 +71,9 @@ pub fn effective_stt(cfg: &Config, dev_model: Option<&Path>) -> Option<ModelEntr
 }
 
 /// Whether switching from `old` to `new` needs a model reload: a different entry, or the
-/// same entry with a changed source, remote model, timeout or API-key flag. Display fields
-/// (name, info, size) do not count.
-pub fn stt_changed(old: Option<&ModelEntry>, new: Option<&ModelEntry>) -> bool {
+/// same entry with a changed backend, source, remote model, timeout or API-key flag. Display
+/// fields (name, info, size) do not count. Used for both roles.
+pub fn entry_changed(old: Option<&ModelEntry>, new: Option<&ModelEntry>) -> bool {
     let key = |e: &ModelEntry| {
         (
             e.id.clone(),
@@ -87,7 +91,7 @@ pub fn stt_changed(old: Option<&ModelEntry>, new: Option<&ModelEntry>) -> bool {
 /// dev default, so both sides are compared as the app actually runs them.
 pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
     Changes {
-        model: stt_changed(
+        model: entry_changed(
             effective_stt(old, dev_model).as_ref(),
             effective_stt(new, dev_model).as_ref(),
         ) || old.stt.use_gpu != new.stt.use_gpu,
@@ -98,10 +102,31 @@ pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
         options: old.stt.language != new.stt.language
             || old.stt.initial_prompt != new.stt.initial_prompt
             || old.pipeline != new.pipeline
-            || old.insertion.trailing_space != new.insertion.trailing_space,
+            || old.insertion.trailing_space != new.insertion.trailing_space
+            || old.rewrite.mode != new.rewrite.mode
+            || old.rewrite.budget_ms != new.rewrite.budget_ms
+            || old.rewrite.remove_fillers != new.rewrite.remove_fillers
+            || old.rewrite.dictionary != new.rewrite.dictionary,
         hotkey: old.hotkey != new.hotkey,
         vad: old.ui.sound_cues != new.ui.sound_cues,
+        llm: llm_changed(old, new),
+        mode: old.rewrite.mode != new.rewrite.mode,
     }
+}
+
+/// Whether the rewrite engine must be rebuilt: the active LLM entry (see [`entry_changed`]),
+/// the local server's settings, or anything the engine's own pre-pass depends on.
+fn llm_changed(old: &Config, new: &Config) -> bool {
+    let (a, b) = (&old.rewrite, &new.rewrite);
+    entry_changed(
+        old.models.active(ModelRole::Llm),
+        new.models.active(ModelRole::Llm),
+    ) || a.use_gpu != b.use_gpu
+        || a.ctx_size != b.ctx_size
+        || a.keep_loaded_mins != b.keep_loaded_mins
+        || a.remove_fillers != b.remove_fillers
+        || a.dictionary != b.dictionary
+        || old.stt.language != new.stt.language
 }
 
 /// Language codes whisper.cpp understands (`g_lang` in whisper.cpp), plus `auto`.
@@ -156,6 +181,7 @@ pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
     out.insertion.restore_delay_ms = incoming.insertion.restore_delay_ms;
     out.insertion.trailing_space = incoming.insertion.trailing_space;
     out.ui.sound_cues = incoming.ui.sound_cues;
+    out.rewrite = incoming.rewrite.clone();
     out
 }
 
@@ -176,6 +202,7 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
     if cfg.audio.preroll_ms > MAX_PREROLL_MS {
         return Err(format!("Pre-roll must be at most {MAX_PREROLL_MS} ms"));
     }
+    cfg.rewrite.validate()?;
     Ok(())
 }
 
@@ -185,6 +212,9 @@ pub fn pipeline_options(cfg: &Config) -> PipelineOptions {
         stt: cfg.stt_opts(),
         min_duration: Duration::from_millis(cfg.pipeline.min_duration_ms),
         trailing_space: cfg.insertion.trailing_space,
+        prepass: cfg.rewrite.prepass_options(&cfg.stt.language, false),
+        rewrite_mode: cfg.rewrite.mode,
+        rewrite_budget: Duration::from_millis(cfg.rewrite.budget_ms),
         ..PipelineOptions::default()
     }
 }
@@ -237,7 +267,7 @@ pub fn mic_config(cfg: &Config) -> MicConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aks_core::{HotkeyMode, InsertMethod};
+    use aks_core::{HotkeyMode, InsertMethod, Replacement, RewriteMode};
 
     #[test]
     fn identical_configs_change_nothing() {
@@ -281,6 +311,7 @@ mod tests {
             &|c| c.stt.language = "de".into(),
             Changes {
                 options: true,
+                llm: true,
                 ..Changes::default()
             },
         );
@@ -393,6 +424,110 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_fields_map_to_llm_and_options() {
+        let base = Config::default();
+        let diff_of = |f: &dyn Fn(&mut Config)| {
+            let mut c = base.clone();
+            f(&mut c);
+            diff(&base, &c, None)
+        };
+        let options_only = Changes {
+            options: true,
+            ..Changes::default()
+        };
+        let llm_only = Changes {
+            llm: true,
+            ..Changes::default()
+        };
+        let both = Changes {
+            options: true,
+            llm: true,
+            ..Changes::default()
+        };
+        assert_eq!(
+            diff_of(&|c| c.rewrite.mode = RewriteMode::Raw),
+            Changes {
+                options: true,
+                mode: true,
+                ..Changes::default()
+            }
+        );
+        assert_eq!(diff_of(&|c| c.rewrite.budget_ms = 900), options_only);
+        assert_eq!(diff_of(&|c| c.rewrite.use_gpu = false), llm_only);
+        assert_eq!(diff_of(&|c| c.rewrite.ctx_size = 8192), llm_only);
+        assert_eq!(diff_of(&|c| c.rewrite.keep_loaded_mins = 0), llm_only);
+        assert_eq!(diff_of(&|c| c.rewrite.remove_fillers = false), both);
+        assert_eq!(
+            diff_of(&|c| c.rewrite.dictionary = vec![Replacement {
+                from: "a".into(),
+                to: "b".into(),
+            }]),
+            both
+        );
+    }
+
+    #[test]
+    fn llm_entry_changes_rebuild_only_the_rewrite_engine() {
+        let mut base = Config::default();
+        let mut e = entry("/q.gguf");
+        e.backend = ModelBackend::LlamaServer;
+        let id = base.models.add(ModelRole::Llm, e);
+        // Registered but not active: nothing to rebuild.
+        assert_eq!(diff(&Config::default(), &base, None), Changes::default());
+        let mut active = base.clone();
+        active.models.active_llm = Some(id.clone());
+        let llm_only = Changes {
+            llm: true,
+            ..Changes::default()
+        };
+        assert_eq!(diff(&base, &active, None), llm_only);
+        assert_eq!(diff(&active, &base, None), llm_only);
+        // Display fields do not count; the API-key flag does.
+        let mut renamed = active.clone();
+        renamed.models.llm[0].name = "Qwen".into();
+        assert_eq!(diff(&active, &renamed, None), Changes::default());
+        let mut keyed = active.clone();
+        keyed.models.llm[0].has_api_key = true;
+        assert_eq!(diff(&active, &keyed, None), llm_only);
+    }
+
+    #[test]
+    fn merge_takes_rewrite_but_not_models() {
+        let mut current = Config::default();
+        let id = current.models.add(ModelRole::Llm, entry("/q.gguf"));
+        current.models.active_llm = Some(id);
+        let mut incoming = Config::default();
+        incoming.rewrite.mode = RewriteMode::Structured;
+        incoming.rewrite.budget_ms = 1500;
+        incoming.rewrite.keep_loaded_mins = 0;
+        incoming.rewrite.use_gpu = false;
+        incoming.rewrite.ctx_size = 2048;
+        incoming.rewrite.remove_fillers = false;
+        incoming.rewrite.dictionary = vec![Replacement {
+            from: "k8s".into(),
+            to: "Kubernetes".into(),
+        }];
+        let m = merge_owned(&current, &incoming);
+        assert_eq!(m.rewrite, incoming.rewrite);
+        assert_eq!(m.models, current.models);
+    }
+
+    #[test]
+    fn validation_checks_rewrite() {
+        let mut c = Config::default();
+        c.rewrite.budget_ms = 50;
+        assert!(validate(&c).unwrap_err().contains("time limit"));
+        c.rewrite.budget_ms = 2000;
+        c.rewrite.ctx_size = 10;
+        assert!(validate(&c).is_err());
+        c.rewrite.ctx_size = 4096;
+        c.rewrite.keep_loaded_mins = 5000;
+        assert!(validate(&c).is_err());
+        c.rewrite.keep_loaded_mins = 0;
+        assert!(validate(&c).is_ok());
+    }
+
+    #[test]
     fn languages() {
         for ok in ["en", "DE", " auto ", "", "yue", "haw"] {
             assert!(validate_language(ok).is_ok(), "{ok}");
@@ -444,11 +579,11 @@ mod tests {
     fn model_change_rules() {
         let a = entry("/a.bin");
         let mut b = a.clone();
-        assert!(!stt_changed(Some(&a), Some(&b)));
+        assert!(!entry_changed(Some(&a), Some(&b)));
         b.name = "renamed".into();
         b.info = Some("detected".into());
         b.size_bytes = Some(5);
-        assert!(!stt_changed(Some(&a), Some(&b)), "display fields only");
+        assert!(!entry_changed(Some(&a), Some(&b)), "display fields only");
         for f in [
             |e: &mut ModelEntry| e.source = "/other.bin".into(),
             |e: &mut ModelEntry| e.remote_model = Some("whisper-1".into()),
@@ -458,11 +593,11 @@ mod tests {
         ] {
             let mut c = a.clone();
             f(&mut c);
-            assert!(stt_changed(Some(&a), Some(&c)));
+            assert!(entry_changed(Some(&a), Some(&c)));
         }
-        assert!(stt_changed(None, Some(&a)));
-        assert!(stt_changed(Some(&a), None));
-        assert!(!stt_changed(None, None));
+        assert!(entry_changed(None, Some(&a)));
+        assert!(entry_changed(Some(&a), None));
+        assert!(!entry_changed(None, None));
     }
 
     #[test]
@@ -496,8 +631,18 @@ mod tests {
         c.insertion.method = InsertMethod::Type;
         c.insertion.restore_delay_ms = 220;
         c.audio.device = Some("  ".into());
+        c.rewrite.mode = RewriteMode::Structured;
+        c.rewrite.budget_ms = 1200;
+        c.rewrite.remove_fillers = false;
         let o = pipeline_options(&c);
         assert!(o.stt.language.is_none());
+        assert_eq!(o.rewrite_mode, RewriteMode::Structured);
+        assert_eq!(o.rewrite_budget, Duration::from_millis(1200));
+        assert!(!o.prepass.remove_fillers && !o.prepass.english);
+        assert!(
+            !o.prepass.strip_discourse_markers,
+            "the pipeline keeps discourse markers; only the engine strips them"
+        );
         assert_eq!(o.min_duration, Duration::from_millis(400));
         assert!(o.trailing_space);
         let i = insert_options(&c);

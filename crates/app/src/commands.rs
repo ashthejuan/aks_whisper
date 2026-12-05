@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use aks_core::{Config, HotkeyMode, ModelDescriptor, ModelRole};
+use aks_core::{Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode};
 use aks_platform::permissions::{self, Permission, PermissionState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -17,6 +17,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
 use crate::downloads::{self, DefaultView};
+use crate::llm::{self, RewriteStatusView};
 use crate::models::{self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult};
 use crate::status::StatusView;
 use crate::window;
@@ -327,6 +328,18 @@ pub async fn cancel_download(app: AppHandle, id: String) -> CmdResult<()> {
 #[tauri::command]
 pub async fn pipeline_state(state: State<'_, AppState>) -> CmdResult<StatusView> {
     Ok(state.view())
+}
+
+/// Rewrite mode, model and server state, and the last rewrite outcome.
+#[tauri::command]
+pub async fn rewrite_status(app: AppHandle) -> CmdResult<RewriteStatusView> {
+    blocking(move || llm::current_view(&app)).await
+}
+
+/// Switch the rewrite mode (same path as the tray's "Rewrite mode" items).
+#[tauri::command]
+pub async fn set_rewrite_mode(app: AppHandle, mode: RewriteMode) -> CmdResult<()> {
+    blocking(move || llm::set_mode(&app, mode)).await
 }
 
 #[tauri::command]

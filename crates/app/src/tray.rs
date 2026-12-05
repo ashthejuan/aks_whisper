@@ -2,20 +2,34 @@
 
 use std::sync::Mutex;
 
+use aks_core::RewriteMode;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
 use crate::status::Glyph;
-use crate::window;
+use crate::{llm, window};
 
 const ID_COPY: &str = "copy-last";
 const ID_SETTINGS: &str = "settings";
 const ID_PERMISSIONS: &str = "permissions";
 const ID_QUIT: &str = "quit";
+const ID_MODE_RAW: &str = "mode-raw";
+const ID_MODE_CLEAN: &str = "mode-clean";
+const ID_MODE_STRUCTURED: &str = "mode-structured";
+
+/// The rewrite mode a menu id selects.
+fn mode_for_id(id: &str) -> Option<RewriteMode> {
+    match id {
+        ID_MODE_RAW => Some(RewriteMode::Raw),
+        ID_MODE_CLEAN => Some(RewriteMode::Clean),
+        ID_MODE_STRUCTURED => Some(RewriteMode::Structured),
+        _ => None,
+    }
+}
 
 // macOS: black template glyphs (the system tints them). Windows: white glyph on a dark tile.
 #[cfg(target_os = "macos")]
@@ -50,6 +64,36 @@ struct Shown {
     has_text: bool,
 }
 
+/// The "Rewrite mode" check items; exactly one is checked.
+pub struct ModeMenu {
+    items: [(RewriteMode, CheckMenuItem<Wry>); 3],
+}
+
+impl ModeMenu {
+    fn build(app: &AppHandle, current: RewriteMode) -> tauri::Result<Self> {
+        let item = |id: &str, label: &str, mode: RewriteMode| {
+            CheckMenuItem::with_id(app, id, label, true, mode == current, None::<&str>)
+                .map(|i| (mode, i))
+        };
+        Ok(Self {
+            items: [
+                item(ID_MODE_RAW, "Raw", RewriteMode::Raw)?,
+                item(ID_MODE_CLEAN, "Clean", RewriteMode::Clean)?,
+                item(ID_MODE_STRUCTURED, "Structured", RewriteMode::Structured)?,
+            ],
+        })
+    }
+
+    /// Check `mode`'s item and uncheck the others.
+    pub fn set(&self, mode: RewriteMode) {
+        for (m, item) in &self.items {
+            if let Err(e) = item.set_checked(*m == mode) {
+                tracing::warn!("tray mode check update failed: {e}");
+            }
+        }
+    }
+}
+
 /// The tray icon plus the handles needed to update it.
 pub struct Tray {
     icon: TrayIcon,
@@ -59,16 +103,21 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Create the tray icon and its menu.
-    pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
+    /// Create the tray icon and its menu; also returns the rewrite-mode items (checked for
+    /// `mode`), which other threads update.
+    pub fn build(app: &AppHandle, mode: RewriteMode) -> tauri::Result<(Tray, ModeMenu)> {
         let status_item = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
         let copy_item =
             MenuItem::with_id(app, ID_COPY, "Copy last transcript", false, None::<&str>)?;
         let settings = MenuItem::with_id(app, ID_SETTINGS, "Settings…", true, None::<&str>)?;
         let quit = MenuItem::with_id(app, ID_QUIT, "Quit aks_whisper", true, None::<&str>)?;
+        let modes = ModeMenu::build(app, mode)?;
+        let [(_, raw), (_, clean), (_, structured)] = &modes.items;
+        let mode_menu = Submenu::with_items(app, "Rewrite mode", true, &[raw, clean, structured])?;
         let menu = Menu::new(app)?;
         menu.append(&status_item)?;
         menu.append(&copy_item)?;
+        menu.append(&mode_menu)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         menu.append(&settings)?;
         if cfg!(target_os = "macos") {
@@ -86,12 +135,13 @@ impl Tray {
             .show_menu_on_left_click(true)
             .on_menu_event(on_menu_event)
             .build(app)?;
-        Ok(Tray {
+        let tray = Tray {
             icon,
             status_item,
             copy_item,
             shown: Mutex::new(None),
-        })
+        };
+        Ok((tray, modes))
     }
 
     /// Show `line` in the menu/tooltip, switch the icon to `glyph`, and enable "Copy last
@@ -145,7 +195,34 @@ fn copy_last(app: &AppHandle) {
     }
 }
 
+/// Switch the rewrite mode off the main thread (it saves the config).
+fn select_mode(app: &AppHandle, mode: RewriteMode) {
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("aks-mode".into())
+        .spawn(move || {
+            if let Err(e) = llm::set_mode(&app, mode)
+                && let Some(state) = app.try_state::<AppState>()
+            {
+                tracing::warn!("rewrite mode switch failed: {e}");
+                // The menu flipped the clicked item itself: show the saved mode again.
+                let saved = lock(&state.config).rewrite.mode;
+                state.mode_menu.set(saved);
+                let _ = state
+                    .ui
+                    .send(UiMsg::Notice(format!("Could not switch mode: {e}")));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the mode switch: {e}");
+    }
+}
+
 fn on_menu_event(app: &AppHandle, event: MenuEvent) {
+    if let Some(mode) = mode_for_id(event.id().as_ref()) {
+        select_mode(app, mode);
+        return;
+    }
     match event.id().as_ref() {
         ID_COPY => copy_last(app),
         ID_SETTINGS => window::open_settings_async(app),
@@ -155,5 +232,21 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             app::quit(app);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_ids() {
+        assert_eq!(mode_for_id(ID_MODE_RAW), Some(RewriteMode::Raw));
+        assert_eq!(mode_for_id(ID_MODE_CLEAN), Some(RewriteMode::Clean));
+        assert_eq!(
+            mode_for_id(ID_MODE_STRUCTURED),
+            Some(RewriteMode::Structured)
+        );
+        assert_eq!(mode_for_id(ID_QUIT), None);
     }
 }

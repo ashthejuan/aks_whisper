@@ -24,6 +24,7 @@ dependencies = [
  "aks-audio",
  "aks-core",
  "aks-download",
+ "aks-llm",
  "aks-platform",
  "aks-stt",
  "anyhow",

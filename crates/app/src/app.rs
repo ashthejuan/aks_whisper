@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -18,19 +19,21 @@ use std::time::{Duration, Instant};
 use aks_audio::EnergyVad;
 use aks_core::HotkeyConfig;
 use aks_core::{
-    Command, Config, InsertFailure, Pipeline, PipelineEvent, PipelineHandle, PipelineState, Trigger,
+    Command, Config, InsertFailure, Pipeline, PipelineEvent, PipelineHandle, PipelineState,
+    RewriteMode, Trigger,
 };
 use aks_platform::permissions::{self, PermissionState, PermissionStatus};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::downloads::Downloads;
 use crate::hotkeys::{HotkeyCtx, Hotkeys};
+use crate::llm::{self, LlmRuntime};
 use crate::mic::LazyMic;
 use crate::settings::{self, Changes};
 use crate::sink::AppSink;
 use crate::sound::{self, Cue};
 use crate::status::{InsertProblem, LastTranscript, ModelStatus, Status, StatusView};
-use crate::tray::Tray;
+use crate::tray::{ModeMenu, Tray};
 use crate::{model, models, window};
 
 /// How long a notice (errors, "no speech") stays in the status line.
@@ -158,6 +161,12 @@ pub struct AppState {
     pub hotkeys: Mutex<Hotkeys>,
     pub hotkey_ctx: Arc<HotkeyCtx>,
     pub model_gen: Mutex<ModelGen>,
+    /// The LLM rewrite engine and its `llama-server`.
+    pub llm: LlmRuntime,
+    /// The tray's rewrite-mode check items.
+    pub mode_menu: ModeMenu,
+    /// Set once [`shutdown`] has started.
+    shutting_down: AtomicBool,
     last_hook_retry: Mutex<Option<Instant>>,
     /// Last seen microphone permission, to rebuild the mic when it becomes granted.
     mic_perm: Mutex<Option<PermissionState>>,
@@ -364,7 +373,8 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     );
     tracing::info!("pipeline started");
     let hotkey_ctx = HotkeyCtx::new(pipeline.clone(), config.hotkey.mode, ui_tx.clone());
-    let tray = Tray::build(&handle)?;
+    let (tray, mode_menu) = Tray::build(&handle, config.rewrite.mode)?;
+    let llm_config = config.clone();
 
     let hotkey_cfg = config.hotkey.clone();
     let is_modifier = matches!(
@@ -394,6 +404,9 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         hotkeys: Mutex::new(Hotkeys::new(handle.clone(), Arc::clone(&hotkey_ctx))),
         hotkey_ctx,
         model_gen: Mutex::new(ModelGen::default()),
+        llm: LlmRuntime::default(),
+        mode_menu,
+        shutting_down: AtomicBool::new(false),
         last_hook_retry: Mutex::new(None),
         mic_perm: Mutex::new(Some(perms.microphone)),
         ui: ui_tx.clone(),
@@ -406,6 +419,14 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // The model takes longest: start it first (it only spawns a loader thread).
     model::load_in_background(&handle, effective, use_gpu);
+    // Kill a server orphaned by a crash (waits up to ~1 s), then build the rewrite engine.
+    let llm_handle = handle.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("aks-llm-start".into())
+        .spawn(move || llm::start(&llm_handle, &llm_config))
+    {
+        tracing::warn!("cannot start the rewrite engine: {e}; dictation pastes unrewritten text");
+    }
     // Migrated entries lack size/details; fill them in without blocking startup.
     models::redetect_in_background(&handle);
 
@@ -492,6 +513,15 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         let eff = settings::effective_stt(cfg, state.dev_model.as_deref());
         model::load_in_background(app, eff, cfg.stt.use_gpu);
     }
+    if ch.llm {
+        // Prewarms after the rebuild when the mode is not Raw.
+        llm::apply(app, cfg);
+    } else if ch.mode && cfg.rewrite.mode != RewriteMode::Raw {
+        state.llm.prewarm();
+    }
+    if ch.mode {
+        state.mode_menu.set(cfg.rewrite.mode);
+    }
     warnings
 }
 
@@ -513,25 +543,38 @@ pub fn finish_onboarding(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Quit from the tray: stop the pipeline off the main thread with a bounded wait, then exit.
+/// Stop the pipeline (bounded wait), then the rewrite runtime and its `llama-server`.
+/// Idempotent: the tray's Quit and `RunEvent::Exit` both call it. Blocks for a few seconds
+/// at most.
+pub fn shutdown(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    if state.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let pipeline = state.pipeline.clone();
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("aks-shutdown".into())
+        .spawn(move || {
+            pipeline.shutdown();
+            let _ = tx.send(());
+        });
+    if rx.recv_timeout(SHUTDOWN_WAIT).is_err() {
+        tracing::warn!("pipeline did not stop within {SHUTDOWN_WAIT:?}; exiting");
+    }
+    // No dictation can prewarm or rewrite any more: now the server can stay stopped.
+    state.llm.shutdown();
+}
+
+/// Quit from the tray: shut down off the main thread with bounded waits, then exit.
 pub fn quit(app: &AppHandle) {
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("aks-quit".into())
         .spawn(move || {
-            if let Some(state) = app.try_state::<AppState>() {
-                let pipeline = state.pipeline.clone();
-                let (tx, rx) = mpsc::channel();
-                let _ = std::thread::Builder::new()
-                    .name("aks-shutdown".into())
-                    .spawn(move || {
-                        pipeline.shutdown();
-                        let _ = tx.send(());
-                    });
-                if rx.recv_timeout(SHUTDOWN_WAIT).is_err() {
-                    tracing::warn!("pipeline did not stop within {SHUTDOWN_WAIT:?}; exiting");
-                }
-            }
+            shutdown(&app);
             app.exit(0);
         });
     if spawned.is_err() {
@@ -631,7 +674,10 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
 fn is_busy(s: &PipelineState) -> bool {
     matches!(
         s,
-        PipelineState::Recording | PipelineState::Transcribing | PipelineState::Inserting
+        PipelineState::Recording
+            | PipelineState::Transcribing
+            | PipelineState::Rewriting
+            | PipelineState::Inserting
     )
 }
 
@@ -668,12 +714,17 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
             audio_ms,
             stt_ms,
             total_ms,
-            ..
+            rewrite,
         } => {
             let chars = text.chars().count();
-            tracing::info!(chars, audio_ms, stt_ms, total_ms, "inserted");
+            let (kind, llm_ms, reason) = llm::describe(&rewrite);
+            tracing::info!(chars, audio_ms, stt_ms, total_ms, rewrite = kind, llm_ms = ?llm_ms, reason = ?reason, "inserted");
             *lock(&state.last_text) = Some(text);
+            if state.llm.allow_notice(&rewrite, Instant::now()) {
+                let _ = state.ui.send(UiMsg::Notice(llm::UNAVAILABLE_NOTICE.into()));
+            }
             let mut s = lock(&state.status);
+            s.rewrite.last = Some(rewrite);
             s.last = Some(LastTranscript {
                 chars,
                 audio_ms,

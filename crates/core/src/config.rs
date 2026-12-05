@@ -242,9 +242,14 @@ pub fn is_english(language: &str) -> bool {
     l == "en" || l.starts_with("en-") || l.starts_with("en_")
 }
 
+/// The app's data directory (OS app-data dir for `dev.aks.aks_whisper`).
+pub fn data_dir() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_dir().to_path_buf())
+}
+
 /// Directory where the app stores downloaded models (`<data_dir>/models`).
 pub fn models_dir() -> Option<PathBuf> {
-    ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_dir().join("models"))
+    data_dir().map(|d| d.join("models"))
 }
 
 /// Deterministic model id (`m-` + 12 hex of FNV-1a 64) so repeated migrations of the same
