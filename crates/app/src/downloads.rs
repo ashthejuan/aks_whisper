@@ -306,9 +306,7 @@ fn register_download(app: &AppHandle, model: &DefaultModel, path: &Path) -> Resu
     tracing::info!(%id, ?role, "downloaded model registered");
     // Re-downloading a model that is already registered and active but failed to load (e.g.
     // its file was missing) must retry the load; the registry itself did not change.
-    if role == ModelRole::Stt {
-        models::update_registry(app, models::Force::IfNotRunning(&id), |_| Ok(()))?;
-    }
+    models::update_registry(app, models::Force::IfNotRunning(&id), |_| Ok(()))?;
     Ok(())
 }
 

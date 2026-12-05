@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aks_core::AbortFlag;
 use aks_llm::{
     ChatMessage, ChatRequest, LlmEndpoint, LlmError, OpenAiLlmClient, Sidecar, SidecarConfig,
-    SidecarError, SidecarStatus,
+    SidecarError, SidecarStatus, kill_stale,
 };
 use tempfile::TempDir;
 
@@ -316,6 +316,26 @@ fn idle_server_is_stopped_unless_leased() {
 }
 
 #[test]
+fn prewarm_keeps_a_ready_server_from_idling_out() {
+    let fx = Fixture::new();
+    let mut cfg = fx.config("ok");
+    cfg.idle_timeout = Some(Duration::from_millis(400));
+    let sidecar = Sidecar::new(cfg);
+    drop(sidecar.acquire().unwrap());
+    let pid = fx.last_pid();
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(200));
+        sidecar.prewarm();
+    }
+    // 1.2 s past the last use, but prewarmed every 200 ms.
+    assert!(matches!(sidecar.status(), SidecarStatus::Ready { .. }));
+    assert!(process_alive(pid));
+    assert!(wait_until(Duration::from_secs(3), || {
+        sidecar.status() == SidecarStatus::Stopped
+    }));
+}
+
+#[test]
 fn stop_and_last_drop_kill_the_server() {
     let fx = Fixture::new();
     let sidecar = fx.sidecar("ok");
@@ -611,4 +631,118 @@ fn real_llama_server_answers() {
         reply.usage
     );
     assert!(!reply.content.trim().is_empty());
+}
+
+fn read_pidfile(path: &Path) -> Option<(u32, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    Some((lines.next()?.parse().ok()?, lines.next()?.to_string()))
+}
+
+#[test]
+fn pidfile_is_written_on_start_and_removed_on_stop() {
+    let fx = Fixture::new();
+    let path = fx.dir.path().join("sub").join("llama.pid");
+    let mut cfg = fx.config("ok");
+    cfg.pidfile = Some(path.clone());
+    let sidecar = Sidecar::new(cfg);
+    drop(sidecar.acquire().unwrap());
+    let (pid, binary) = read_pidfile(&path).expect("pidfile written");
+    assert_eq!(pid, fx.last_pid());
+    assert!(Path::new(&binary).is_absolute());
+    assert_eq!(Path::new(&binary), Path::new(FAKE));
+    sidecar.stop();
+    assert!(!path.exists());
+    assert!(gone(pid));
+}
+
+#[test]
+fn pidfile_is_removed_when_the_server_goes_idle() {
+    let fx = Fixture::new();
+    let path = fx.dir.path().join("llama.pid");
+    let mut cfg = fx.config("ok");
+    cfg.pidfile = Some(path.clone());
+    cfg.idle_timeout = Some(Duration::from_millis(300));
+    let sidecar = Sidecar::new(cfg);
+    drop(sidecar.acquire().unwrap());
+    assert!(path.exists());
+    assert!(wait_until(Duration::from_secs(3), || !path.exists()));
+}
+
+#[test]
+fn pidfile_is_removed_after_a_failed_start() {
+    let fx = Fixture::new();
+    let path = fx.dir.path().join("llama.pid");
+    let mut cfg = fx.config("crash");
+    cfg.pidfile = Some(path.clone());
+    let sidecar = Sidecar::new(cfg);
+    assert!(sidecar.acquire().is_err());
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+fn spawn_fake_directly(fx: &Fixture) -> std::process::Child {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::process::Command::new(FAKE)
+        .args(["--port", &port.to_string(), "--fake-mode", "hang"])
+        .arg("-m")
+        .arg(fx.model())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_stale_kills_a_matching_orphan() {
+    let fx = Fixture::new();
+    let mut child = spawn_fake_directly(&fx);
+    let pid = child.id();
+    let path = fx.dir.path().join("llama.pid");
+    std::fs::write(&path, format!("{pid}\n{FAKE}\n")).unwrap();
+    // Reap the child as soon as it dies, as init would for a real orphan.
+    let waiter = thread::spawn(move || child.wait());
+    assert_eq!(kill_stale(&path), Some(pid));
+    waiter.join().unwrap().unwrap();
+    assert!(gone(pid));
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_stale_leaves_a_different_program_alone() {
+    let fx = Fixture::new();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let path = fx.dir.path().join("llama.pid");
+    std::fs::write(&path, format!("{pid}\n{FAKE}\n")).unwrap();
+    assert_eq!(kill_stale(&path), None);
+    assert!(process_alive(pid));
+    assert!(!path.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn kill_stale_ignores_missing_and_malformed_files() {
+    let fx = Fixture::new();
+    let path = fx.dir.path().join("llama.pid");
+    assert_eq!(kill_stale(&path), None);
+    for junk in ["", "not a pid\n/bin/x\n", "123\n", "1\n/sbin/launchd\n"] {
+        std::fs::write(&path, junk).unwrap();
+        assert_eq!(kill_stale(&path), None, "{junk:?}");
+        assert!(!path.exists());
+    }
+    // A pid that no longer exists.
+    std::fs::write(&path, format!("4000000\n{FAKE}\n")).unwrap();
+    assert_eq!(kill_stale(&path), None);
+    assert!(!path.exists());
 }

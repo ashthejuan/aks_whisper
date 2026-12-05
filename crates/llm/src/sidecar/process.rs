@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -73,6 +74,8 @@ pub(super) struct ServerProcess {
     port: u16,
     logs: LogTail,
     readers: Vec<JoinHandle<()>>,
+    /// Pidfile written for this child; removed on drop if it still names it.
+    pidfile: Option<PathBuf>,
 }
 
 impl ServerProcess {
@@ -130,6 +133,9 @@ impl Drop for ServerProcess {
         // `kill` on an already-exited child is a harmless error; `wait` reaps it either way.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(path) = &self.pidfile {
+            super::stale::remove_if_pid(path, self.child.id());
+        }
     }
 }
 
@@ -179,7 +185,9 @@ fn spawn(
     job: Option<&ProcessJob>,
 ) -> Result<ServerProcess, SidecarError> {
     let port = free_port().map_err(|e| SidecarError::Spawn(format!("no free port: {e}")))?;
-    let mut cmd = Command::new(&cfg.binary);
+    // Absolute, so the path in the pidfile matches what `ps` shows for the process.
+    let binary = std::path::absolute(&cfg.binary).unwrap_or_else(|_| cfg.binary.clone());
+    let mut cmd = Command::new(&binary);
     cmd.args(server_args(cfg, port))
         .env("LLAMA_API_KEY", key)
         .stdin(Stdio::null())
@@ -205,7 +213,14 @@ fn spawn(
         port,
         logs: LogTail::default(),
         readers: Vec::new(),
+        pidfile: None,
     };
+    if let Some(path) = &cfg.pidfile {
+        // Set only once written, so a failed write never deletes someone else's file.
+        if super::stale::write(path, process.child.id(), &binary) {
+            process.pidfile = Some(path.clone());
+        }
+    }
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         process
             .child

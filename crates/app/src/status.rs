@@ -3,7 +3,7 @@
 //! Pure data: the UI updater thread owns the mutations, the tray and windows render
 //! [`StatusView`].
 
-use aks_core::PipelineState;
+use aks_core::{ModelBackend, PipelineState, RewriteResult};
 use serde::Serialize;
 
 /// Longest status line shown in the tray menu; longer messages are cut with an ellipsis.
@@ -30,6 +30,19 @@ pub struct LastTranscript {
     pub audio_ms: u64,
     pub stt_ms: u64,
     pub total_ms: u64,
+}
+
+/// The rewrite model as last built (see `llm.rs`), plus the last rewrite outcome.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RewriteStatus {
+    /// Display name of the active LLM entry, if one is set.
+    pub model: Option<String>,
+    /// Its backend.
+    pub backend: Option<ModelBackend>,
+    /// Why no engine could be built (e.g. "llama-server not found").
+    pub error: Option<String>,
+    /// What the rewrite step did for the last transcript (never contains text).
+    pub last: Option<RewriteResult>,
 }
 
 /// A condition that blocks inserting text and stays shown until it clears.
@@ -67,6 +80,7 @@ pub struct Status {
     /// Short-lived message (last error, no speech), with its id for expiry.
     pub notice: Option<(u64, String)>,
     pub last: Option<LastTranscript>,
+    pub rewrite: RewriteStatus,
 }
 
 impl Default for Status {
@@ -80,6 +94,7 @@ impl Default for Status {
             insert_problem: None,
             notice: None,
             last: None,
+            rewrite: RewriteStatus::default(),
         }
     }
 }
@@ -96,6 +111,7 @@ pub struct StatusView {
     pub insert_problem: Option<InsertProblem>,
     pub notice: Option<String>,
     pub last: Option<LastTranscript>,
+    pub rewrite: RewriteStatus,
 }
 
 impl Status {
@@ -106,6 +122,7 @@ impl Status {
         let line = match &self.pipeline {
             PipelineState::Recording => "Recording…".to_string(),
             PipelineState::Transcribing => "Transcribing…".to_string(),
+            PipelineState::Rewriting => "Rewriting…".to_string(),
             PipelineState::Inserting => "Inserting…".to_string(),
             _ => self.idle_line(),
         };
@@ -159,7 +176,9 @@ impl Status {
     pub fn glyph(&self) -> Glyph {
         match self.pipeline {
             PipelineState::Recording => Glyph::Recording,
-            PipelineState::Transcribing | PipelineState::Inserting => Glyph::Busy,
+            PipelineState::Transcribing | PipelineState::Rewriting | PipelineState::Inserting => {
+                Glyph::Busy
+            }
             _ if self.blocked() => Glyph::Error,
             _ => Glyph::Idle,
         }
@@ -177,6 +196,7 @@ impl Status {
             insert_problem: self.insert_problem,
             notice: self.notice.as_ref().map(|(_, n)| n.clone()),
             last: self.last,
+            rewrite: self.rewrite.clone(),
         }
     }
 }
@@ -233,6 +253,9 @@ mod tests {
         assert_eq!(s.glyph(), Glyph::Recording);
         s.pipeline = PipelineState::Inserting;
         assert_eq!(s.glyph(), Glyph::Busy);
+        s.pipeline = PipelineState::Rewriting;
+        assert_eq!(s.line(), "Rewriting…");
+        assert_eq!(s.glyph(), Glyph::Busy);
         s.pipeline = PipelineState::Idle;
         assert_eq!(s.glyph(), Glyph::Error);
         let mut r = ready();
@@ -259,5 +282,12 @@ mod tests {
         assert_eq!(v["line"], "Ready");
         assert_eq!(v["model"]["state"], "ready");
         assert_eq!(v["pipeline"]["state"], "idle");
+        assert!(v["rewrite"]["last"].is_null());
+        let mut s = ready();
+        s.rewrite.last = Some(RewriteResult::Rewritten { llm_ms: 12 });
+        s.rewrite.backend = Some(ModelBackend::LlamaServer);
+        let v = serde_json::to_value(s.view()).unwrap_or_default();
+        assert_eq!(v["rewrite"]["last"]["kind"], "rewritten");
+        assert_eq!(v["rewrite"]["backend"], "llama_server");
     }
 }

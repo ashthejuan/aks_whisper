@@ -31,7 +31,7 @@
   function dotClass(view) {
     const s = view.pipeline && view.pipeline.state;
     if (s === "recording") return "is-recording";
-    if (s === "transcribing" || s === "inserting") return "is-busy";
+    if (s === "transcribing" || s === "rewriting" || s === "inserting") return "is-busy";
     if (view.line === "Ready") return "is-ready";
     return "is-problem";
   }

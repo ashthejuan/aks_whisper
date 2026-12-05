@@ -23,4 +23,6 @@ pub use client::{
 };
 pub use engine::{LlmBackend, RewriteEngine};
 pub use locate::{find_llama_server, server_file_name};
-pub use sidecar::{Lease, Sidecar, SidecarConfig, SidecarEndpoint, SidecarError, SidecarStatus};
+pub use sidecar::{
+    Lease, Sidecar, SidecarConfig, SidecarEndpoint, SidecarError, SidecarStatus, kill_stale,
+};

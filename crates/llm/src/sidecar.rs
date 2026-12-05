@@ -34,6 +34,7 @@
 //! The start thread holds only a `Weak` to the sidecar: dropping the last handle cancels it.
 
 mod process;
+mod stale;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -49,6 +50,7 @@ use serde::Serialize;
 
 use crate::client::LlmEndpoint;
 use process::{ProcessJob, ServerProcess};
+pub use stale::kill_stale;
 
 /// A server that dies sooner than this after becoming ready counts as a crash.
 const EARLY_DEATH: Duration = Duration::from_secs(30);
@@ -84,6 +86,12 @@ pub struct SidecarConfig {
     pub idle_timeout: Option<Duration>,
     /// Extra arguments appended last.
     pub extra_args: Vec<String>,
+    /// Where to record the running server's pid and binary path (see [`kill_stale`]), so a
+    /// later run of the app can kill a server orphaned by a crash. `None` writes nothing.
+    ///
+    /// This is part of the config's equality, so [`Sidecar::reconfigure`] with only a
+    /// different pidfile restarts the server: the new file must name the new process.
+    pub pidfile: Option<PathBuf>,
 }
 
 impl SidecarConfig {
@@ -100,6 +108,7 @@ impl SidecarConfig {
             startup_timeout: Duration::from_secs(120),
             idle_timeout: Some(Duration::from_secs(600)),
             extra_args: Vec::new(),
+            pidfile: None,
         }
     }
 }
@@ -628,12 +637,17 @@ impl Sidecar {
     }
 
     /// Start the server in the background if it isn't running or starting; returns at once.
-    /// Does nothing during a crash-loop backoff.
+    /// Does nothing during a crash-loop backoff. A ready server counts as used now, so the
+    /// idle reaper won't unload it while the dictation that prewarmed it is still recording.
     pub fn prewarm(&self) {
         let mut inner = self.shared.lock();
         inner.note_exit();
-        if matches!(inner.state, State::Stopped | State::Failed(_)) {
-            let _ = self.spawn_start(&mut inner);
+        match inner.state {
+            State::Stopped | State::Failed(_) => {
+                let _ = self.spawn_start(&mut inner);
+            }
+            State::Ready(_) => inner.last_used = Instant::now(),
+            _ => {}
         }
     }
 

@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod downloads;
 mod hotkeys;
+mod llm;
 mod mic;
 mod model;
 mod models;
@@ -62,6 +63,8 @@ fn run() -> tauri::Result<()> {
             commands::start_download,
             commands::cancel_download,
             commands::pipeline_state,
+            commands::rewrite_status,
+            commands::set_rewrite_mode,
             commands::finish_onboarding,
             commands::open_settings,
             commands::open_onboarding,
@@ -69,15 +72,16 @@ fn run() -> tauri::Result<()> {
         .setup(app::setup)
         .build(tauri::generate_context!())?;
 
-    app.run(|_handle, event| {
+    app.run(|handle, event| match event {
         // Closing the last window must not quit a tray app; Quit from the tray stops the
         // pipeline first (see `app::quit`) and then exits with a code.
-        if let RunEvent::ExitRequested {
+        RunEvent::ExitRequested {
             code: None, api, ..
-        } = event
-        {
-            api.prevent_exit();
-        }
+        } => api.prevent_exit(),
+        // Any exit (after the tray's Quit this is a no-op): stop the pipeline and the
+        // llama-server so it isn't orphaned.
+        RunEvent::Exit => app::shutdown(handle),
+        _ => {}
     });
     Ok(())
 }

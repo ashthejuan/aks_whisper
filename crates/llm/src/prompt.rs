@@ -202,6 +202,17 @@ pub fn max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
     n.clamp(64.0, 2048.0) as u32
 }
 
+/// Output tokens a rewrite of `text` is expected to need (the output is about as long as the
+/// input: chars / 3.5, +10 %, +8; ×1.3 in Structured). Used for the latency estimate only;
+/// [`max_tokens_for`] is the hard cap sent to the server.
+pub fn expected_tokens_for(text: &str, mode: RewriteMode) -> u32 {
+    let mut n = text.chars().count() as f64 / 3.5 * 1.1 + 8.0;
+    if mode == RewriteMode::Structured {
+        n *= 1.3;
+    }
+    n.clamp(16.0, 2048.0) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +220,15 @@ mod tests {
 
     fn roles(m: &[ChatMessage]) -> Vec<Role> {
         m.iter().map(|m| m.role).collect()
+    }
+
+    #[test]
+    fn expected_tokens_are_well_below_the_cap() {
+        let text = "x".repeat(333);
+        let expected = expected_tokens_for(&text, RewriteMode::Clean);
+        assert!(expected < max_tokens_for(&text, RewriteMode::Clean) * 7 / 10);
+        assert!(expected > 90, "{expected}");
+        assert!(expected_tokens_for("", RewriteMode::Clean) >= 16);
     }
 
     #[test]

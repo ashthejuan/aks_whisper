@@ -25,6 +25,7 @@ aks-audio = { path = "../audio" }
 aks-stt = { path = "../stt" }
 aks-platform = { path = "../platform" }
 aks-download = { path = "../download" }
+aks-llm = { path = "../llm" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

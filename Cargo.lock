@@ -24,6 +24,7 @@ dependencies = [
  "aks-audio",
  "aks-core",
  "aks-download",
+ "aks-llm",
  "aks-platform",
  "aks-stt",
  "anyhow",
@@ -66,6 +67,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "tracing",
 ]
 
 [[package]]
