@@ -586,7 +586,10 @@ impl Worker {
         pre: &str,
         ctx: RewriteCtx,
     ) -> Result<Result<String, Fallback>, ()> {
-        let limit = ctx.budget + REWRITE_GRACE;
+        let limit = ctx
+            .budget
+            .saturating_add(REWRITE_GRACE)
+            .min(MAX_REWRITE_WAIT);
         let (tx, rx) = mpsc::channel();
         let text = pre.to_string();
         let spawned = std::thread::Builder::new()
@@ -601,7 +604,10 @@ impl Worker {
                 "cannot start rewrite thread: {e}"
             ))));
         }
-        let deadline = Instant::now() + limit;
+        // A hand-edited budget must not overflow the clock (a panic here would drop the text).
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .unwrap_or_else(|| Instant::now() + MAX_REWRITE_WAIT);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left.min(ABORT_POLL)) {
@@ -625,6 +631,8 @@ impl Worker {
 
 /// Extra time an engine gets past its budget before the pipeline stops waiting for it.
 const REWRITE_GRACE: Duration = Duration::from_millis(500);
+/// Longest the pipeline ever waits for a rewrite, whatever the configured budget.
+const MAX_REWRITE_WAIT: Duration = Duration::from_secs(30);
 /// How often a waiting rewrite checks for a user cancel.
 const ABORT_POLL: Duration = Duration::from_millis(25);
 
@@ -1432,6 +1440,21 @@ mod tests {
             }
         ));
         assert_eq!(f.sink_log(), ["Hello world"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn huge_budget_does_not_panic() {
+        let (e, _) = llm(|_, _| Ok("Done.".into()));
+        let mut o = opts(0);
+        o.rewrite_budget = Duration::MAX;
+        let f = fixture_with(true, false, o);
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.sink_log(), ["Done."]);
         f.h.shutdown();
     }
 

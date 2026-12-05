@@ -637,12 +637,17 @@ impl Sidecar {
     }
 
     /// Start the server in the background if it isn't running or starting; returns at once.
-    /// Does nothing during a crash-loop backoff.
+    /// Does nothing during a crash-loop backoff. A ready server counts as used now, so the
+    /// idle reaper won't unload it while the dictation that prewarmed it is still recording.
     pub fn prewarm(&self) {
         let mut inner = self.shared.lock();
         inner.note_exit();
-        if matches!(inner.state, State::Stopped | State::Failed(_)) {
-            let _ = self.spawn_start(&mut inner);
+        match inner.state {
+            State::Stopped | State::Failed(_) => {
+                let _ = self.spawn_start(&mut inner);
+            }
+            State::Ready(_) => inner.last_used = Instant::now(),
+            _ => {}
         }
     }
 

@@ -316,6 +316,26 @@ fn idle_server_is_stopped_unless_leased() {
 }
 
 #[test]
+fn prewarm_keeps_a_ready_server_from_idling_out() {
+    let fx = Fixture::new();
+    let mut cfg = fx.config("ok");
+    cfg.idle_timeout = Some(Duration::from_millis(400));
+    let sidecar = Sidecar::new(cfg);
+    drop(sidecar.acquire().unwrap());
+    let pid = fx.last_pid();
+    for _ in 0..6 {
+        thread::sleep(Duration::from_millis(200));
+        sidecar.prewarm();
+    }
+    // 1.2 s past the last use, but prewarmed every 200 ms.
+    assert!(matches!(sidecar.status(), SidecarStatus::Ready { .. }));
+    assert!(process_alive(pid));
+    assert!(wait_until(Duration::from_secs(3), || {
+        sidecar.status() == SidecarStatus::Stopped
+    }));
+}
+
+#[test]
 fn stop_and_last_drop_kill_the_server() {
     let fx = Fixture::new();
     let sidecar = fx.sidecar("ok");
