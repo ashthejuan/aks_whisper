@@ -27,3 +27,6 @@ skills-lock.json
 
 # llama.cpp binaries fetched by scripts/fetch-llama-server.sh
 crates/app/binaries/
+
+# Local debug recordings
+ui-bug-vid.mp4

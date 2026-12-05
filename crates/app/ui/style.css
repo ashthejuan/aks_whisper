@@ -53,6 +53,8 @@ html,
 body {
   margin: 0;
   height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 body {
@@ -70,8 +72,11 @@ body {
 /* ---------- page structure ---------- */
 
 .page {
+  position: relative;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 32px 40px 40px;
 }
 
@@ -328,6 +333,7 @@ select:focus {
 
 /* Segmented control built from radios (keyboard: arrows move within the group). */
 .segmented {
+  position: relative;
   display: inline-flex;
   padding: 2px;
   margin: 0;
@@ -338,10 +344,13 @@ select:focus {
 
 .segmented input {
   position: absolute;
+  top: 0;
+  left: 0;
   opacity: 0;
   width: 1px;
   height: 1px;
   margin: 0;
+  pointer-events: none;
 }
 
 .segmented label {
@@ -422,6 +431,9 @@ select:focus {
 /* ---------- footer action bar ---------- */
 
 .bar {
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 12px;
