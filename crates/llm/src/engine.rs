@@ -7,9 +7,9 @@
 //! Before sending, the engine runs the pre-pass again with sentence-initial discourse markers
 //! stripped ("okay so", "basically", …), which the small model otherwise keeps. It also
 //! skips the request (as [`Fallback::Timeout`]) when the reply can't fit the remaining
-//! budget: `max_tokens_for(text)` at the observed decode speed (running average, initially
+//! budget: `expected_tokens_for(text)` at the observed decode speed (running average, initially
 //! 80 tok/s) plus a fixed 80 ms overhead. Under the default 2 s budget that means
-//! dictations longer than roughly 300 characters get the pre-pass only.
+//! dictations longer than roughly 450-550 characters (about 40 s of speech) get the pre-pass only.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -233,7 +233,7 @@ impl RewriteEngine {
             .tokens_per_sec
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let expected = estimate(prompt::max_tokens_for(text, mode), tps);
+        let expected = estimate(prompt::expected_tokens_for(text, mode), tps);
         if expected > left {
             tracing::info!(
                 "rewrite skipped: needs about {} ms, {} ms left",
@@ -585,6 +585,17 @@ mod tests {
         };
         let _ = remote(&url, None).rewrite(&text, &c);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_twenty_second_dictation_fits_the_default_budget() {
+        // 333 chars (the case that used to be skipped: the estimate used the 1.5x cap).
+        let text = "x".repeat(333);
+        let t = estimate(
+            prompt::expected_tokens_for(&text, RewriteMode::Clean),
+            INITIAL_TOKENS_PER_SEC,
+        );
+        assert!(t < Duration::from_millis(1800), "{t:?}");
     }
 
     #[test]
