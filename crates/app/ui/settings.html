@@ -36,6 +36,64 @@
         </div>
       </section>
 
+      <section class="chapter" aria-labelledby="h-rewrite" id="rewrite-chapter">
+        <h2 id="h-rewrite">Rewrite</h2>
+        <div class="rw-status" id="rw-status" hidden>
+          <div class="row">
+            <span class="rw-model" id="rw-model"></span>
+            <span class="chip" id="rw-pill" role="status" aria-live="polite"></span>
+          </div>
+          <p class="hint" id="rw-last"></p>
+        </div>
+        <div class="field">
+          <span class="label" id="rewrite-mode-label">Rewrite mode</span>
+          <fieldset class="segmented" role="radiogroup" aria-labelledby="rewrite-mode-label" aria-describedby="rewrite-mode-hint">
+            <input type="radio" name="rewrite-mode" id="rewrite-mode-raw" value="raw" />
+            <label for="rewrite-mode-raw">Raw</label>
+            <input type="radio" name="rewrite-mode" id="rewrite-mode-clean" value="clean" />
+            <label for="rewrite-mode-clean">Clean</label>
+            <input type="radio" name="rewrite-mode" id="rewrite-mode-structured" value="structured" />
+            <label for="rewrite-mode-structured">Structured</label>
+          </fieldset>
+          <p class="hint" id="rewrite-mode-hint"></p>
+        </div>
+        <div class="field">
+          <label for="rewrite-budget">Time limit</label>
+          <div class="row">
+            <input type="number" id="rewrite-budget" min="300" max="10000" step="100" aria-describedby="rewrite-budget-msg rewrite-budget-hint" />
+            <span class="unit">ms</span>
+          </div>
+          <p class="msg" id="rewrite-budget-msg"></p>
+          <p class="hint" id="rewrite-budget-hint">If the rewrite takes longer, the basic-cleanup text is pasted.</p>
+        </div>
+        <div class="field">
+          <label for="rewrite-keep">Keep the model loaded for</label>
+          <div class="row">
+            <input type="number" id="rewrite-keep" min="0" max="1440" step="1" aria-describedby="rewrite-keep-msg rewrite-keep-hint" />
+            <span class="unit">minutes</span>
+          </div>
+          <p class="msg" id="rewrite-keep-msg"></p>
+          <p class="hint" id="rewrite-keep-hint">After this much idle time the model unloads to free memory. 0 keeps it loaded always.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="rewrite-gpu" aria-describedby="rewrite-gpu-hint" />
+          <label for="rewrite-gpu">Use the GPU for rewriting</label>
+          <p class="hint" id="rewrite-gpu-hint">Much faster when available. Turn off if the model fails to load.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="rewrite-fillers" aria-describedby="rewrite-fillers-hint" />
+          <label for="rewrite-fillers">Remove filler words</label>
+          <p class="hint" id="rewrite-fillers-hint">Drops words such as "um" and "uh" during basic cleanup.</p>
+        </div>
+        <div class="field">
+          <label for="rewrite-dict">Dictionary</label>
+          <textarea id="rewrite-dict" rows="4" spellcheck="false" autocomplete="off" placeholder="aks whisper => aks_whisper"
+            aria-describedby="rewrite-dict-msg rewrite-dict-hint"></textarea>
+          <p class="msg" id="rewrite-dict-msg" aria-live="polite"></p>
+          <p class="hint" id="rewrite-dict-hint">One replacement per line, written <code>heard =&gt; written</code>. Use it for names and terms that are often misheard.</p>
+        </div>
+      </section>
+
       <section class="chapter" aria-labelledby="h-hotkey">
         <h2 id="h-hotkey">Hotkey</h2>
         <div class="field">

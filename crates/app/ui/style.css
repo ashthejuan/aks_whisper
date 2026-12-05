@@ -205,7 +205,8 @@ input[type="number"] {
   width: 120px;
 }
 
-input::placeholder {
+input::placeholder,
+textarea::placeholder {
   color: var(--ink-3);
 }
 
@@ -822,4 +823,56 @@ progress::-moz-progress-bar {
   button:active:not(:disabled) {
     transform: none;
   }
+}
+
+/* ---------- rewrite chapter ---------- */
+
+.field textarea {
+  width: 100%;
+  min-height: 80px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  color: var(--ink);
+  font: inherit;
+  resize: vertical;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.field textarea:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.rw-status {
+  margin-bottom: 16px;
+}
+
+.rw-status .row {
+  justify-content: space-between;
+}
+
+.rw-model {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip.is-busy {
+  color: var(--ink);
+  font-style: italic;
+}
+
+.rw-status .chip {
+  display: block;
+  line-height: 22px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
