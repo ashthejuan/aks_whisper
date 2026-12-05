@@ -86,7 +86,7 @@
     els.trailingSpace.checked = !!cfg.insertion.trailing_space;
     els.soundCues.checked = !!cfg.ui.sound_cues;
     const rw = cfg.rewrite || {};
-    setRadio("rewrite-mode", rw.mode || "raw");
+    setRadio("rewrite-mode", rw.mode || "clean");
     els.rwBudget.value = rw.budget_ms != null ? rw.budget_ms : 2000;
     els.rwKeep.value = rw.keep_loaded_mins != null ? rw.keep_loaded_mins : 10;
     els.rwGpu.checked = rw.use_gpu !== false;
@@ -506,9 +506,16 @@
       saving = false;
     }
     if (pendingTrayMode) {
-      const mode = pendingTrayMode;
+      // The tray (or this save) changed the mode while saving: the queued value may be
+      // older than what was saved last, so ask for the saved mode.
       pendingTrayMode = null;
-      applyTrayMode(mode);
+      try {
+        const latest = await invoke("get_config");
+        const mode = latest && latest.rewrite && latest.rewrite.mode;
+        if (mode) applyTrayMode(mode);
+      } catch (_) {
+        // the next Save or reload picks it up
+      }
     }
     updateSave();
   }

@@ -521,6 +521,12 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
     }
     if ch.mode {
         state.mode_menu.set(cfg.rewrite.mode);
+        if cfg.rewrite.mode == RewriteMode::Raw {
+            // Nothing rewrites in Raw: free the model's memory.
+            state.llm.stop_sidecar();
+        }
+        // Same event as a tray switch, so every window sees the saved mode.
+        let _ = app.emit(llm::CONFIG_CHANGED, cfg);
     }
     warnings
 }

@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use aks_core::config::data_dir;
@@ -39,10 +39,10 @@ pub const CONFIG_CHANGED: &str = "config-changed";
 const DEFAULT_REMOTE_TIMEOUT_SECS: u64 = 30;
 /// Longest wait at shutdown for an in-flight build's hand-over.
 const SHUTDOWN_BUILD_WAIT: Duration = Duration::from_secs(2);
-/// After the pipeline moved off a local engine, stop the server again this much later: the
-/// old engine may still have been prewarming or rewriting (budget at most 10 s) when it was
-/// replaced, and either can restart the server.
-const LATE_STOP_DELAY: Duration = Duration::from_secs(12);
+/// How often the late stop checks whether the old local engine is gone.
+const LATE_STOP_POLL: Duration = Duration::from_millis(250);
+/// Longest the late stop waits for the old local engine to be dropped.
+const LATE_STOP_MAX_WAIT: Duration = Duration::from_secs(600);
 /// Least time between two "rewrite model unavailable" notices.
 const NOTICE_EVERY: Duration = Duration::from_secs(60);
 /// Shown after a dictation whose rewrite failed because the model is unavailable.
@@ -74,19 +74,14 @@ pub struct LlmRuntime {
     shut_down: AtomicBool,
 }
 
-/// Whether build `generation` may still hand its result over, given the newest requested
-/// generation. A newer request (or shutdown, which bumps the counter) supersedes it.
-pub fn may_hand_over(requested: u64, generation: u64) -> bool {
-    requested == generation
-}
-
 impl LlmRuntime {
     fn next_generation(&self) -> u64 {
         self.requested.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     fn is_current(&self, generation: u64) -> bool {
-        may_hand_over(self.requested.load(Ordering::SeqCst), generation)
+        // A newer request (or shutdown, which bumps the counter) supersedes `generation`.
+        self.requested.load(Ordering::SeqCst) == generation
     }
 
     /// Registry id of the entry whose engine the pipeline has.
@@ -147,7 +142,9 @@ impl LlmRuntime {
         e.is_none_or(|e| !matches!(e.backend(), LlmBackend::Sidecar(_)))
     }
 
-    fn stop_sidecar(&self) {
+    /// Stop the local server now (mode switched to Raw, quitting, model changed). It
+    /// starts again on the next prewarm or rewrite.
+    pub fn stop_sidecar(&self) {
         let s = lock(&self.sidecar).clone();
         if let Some(s) = s {
             s.stop();
@@ -367,13 +364,15 @@ fn hand_over(
     let error = match outcome {
         Outcome::Engine(engine) => {
             tracing::info!(engine = %engine.name(), "rewrite engine ready");
-            *lock(&rt.engine) = Some(Arc::clone(&engine));
+            // Our own strong ref to the old engine goes here, so only the pipeline (and
+            // abandoned rewrite threads) can keep it alive.
+            let old = lock(&rt.engine).replace(Arc::clone(&engine));
             *lock(&rt.running_id) = entry.map(|e| e.id.clone());
             // Replace the engine first, so the old (local) one stops being used, then stop
             // the server it may have started.
             state.pipeline.send(Command::SetLlm(Some(engine.clone())));
             if !matches!(engine.backend(), LlmBackend::Sidecar(_)) {
-                stop_sidecar_now_and_later(app, rt, generation);
+                stop_sidecar_now_and_later(app, rt, generation, old);
             }
             if mode != RewriteMode::Raw {
                 engine.prewarm();
@@ -381,10 +380,10 @@ fn hand_over(
             None
         }
         Outcome::NoModel | Outcome::Failed(_) => {
-            *lock(&rt.engine) = None;
+            let old = lock(&rt.engine).take();
             *lock(&rt.running_id) = None;
             state.pipeline.send(Command::SetLlm(None));
-            stop_sidecar_now_and_later(app, rt, generation);
+            stop_sidecar_now_and_later(app, rt, generation, old);
             match outcome {
                 Outcome::Failed(m) => {
                     tracing::warn!("no rewrite engine: {m}");
@@ -409,22 +408,48 @@ fn hand_over(
     });
 }
 
-/// Stop the server now, and once more after [`LATE_STOP_DELAY`].
-///
-/// `SetLlm` is queued, so the pipeline may still be using the old local engine when the
-/// first stop runs (a prewarm on hotkey-down or a rewrite already under way can restart the
-/// server). The late stop closes that window; it is skipped when a newer build (or shutdown)
-/// superseded `generation` or the current engine is local again.
-fn stop_sidecar_now_and_later(app: &AppHandle, rt: &LlmRuntime, generation: u64) {
-    rt.stop_sidecar();
-    if lock(&rt.sidecar).is_none() {
-        return;
+/// Wait until every strong ref behind `weak` is gone, checking every `poll`, for at most
+/// `max`. Returns whether it was dropped in time.
+pub fn wait_until_dropped<T: ?Sized>(weak: &Weak<T>, poll: Duration, max: Duration) -> bool {
+    let deadline = Instant::now() + max;
+    loop {
+        if weak.strong_count() == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll.min(deadline - now));
     }
+}
+
+/// Stop the server now, and again once the replaced engine `old` is gone (if it was local).
+///
+/// `SetLlm` is queued, and the pipeline applies it only between dictations (it can sit in
+/// STT for many seconds first), so the old local engine may still prewarm or rewrite and
+/// restart the server after the first stop. The late stop waits (bounded) until nothing
+/// holds the old engine any more, then stops the server again unless a newer build (or
+/// shutdown) superseded `generation` or the current engine is local again.
+fn stop_sidecar_now_and_later(
+    app: &AppHandle,
+    rt: &LlmRuntime,
+    generation: u64,
+    old: Option<Arc<RewriteEngine>>,
+) {
+    rt.stop_sidecar();
+    let Some(old) = old.filter(|e| matches!(e.backend(), LlmBackend::Sidecar(_))) else {
+        return;
+    };
+    let weak = Arc::downgrade(&old);
+    drop(old);
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("aks-llm-late-stop".into())
         .spawn(move || {
-            std::thread::sleep(LATE_STOP_DELAY);
+            if !wait_until_dropped(&weak, LATE_STOP_POLL, LATE_STOP_MAX_WAIT) {
+                tracing::warn!("old rewrite engine still in use after {LATE_STOP_MAX_WAIT:?}");
+            }
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
@@ -451,7 +476,8 @@ pub fn start(app: &AppHandle, cfg: &Config) {
 }
 
 /// Switch the rewrite mode (tray and settings command): save it, send the new pipeline
-/// options, update the tray checks, prewarm when leaving Raw and tell the windows.
+/// options, update the tray checks, stop the server in Raw (prewarm otherwise) and tell the
+/// windows.
 /// Blocking (saves the config).
 pub fn set_mode(app: &AppHandle, mode: RewriteMode) -> Result<(), String> {
     let state = app
@@ -480,7 +506,10 @@ pub fn set_mode(app: &AppHandle, mode: RewriteMode) -> Result<(), String> {
         cfg
     };
     tracing::info!(?mode, "rewrite mode set");
-    if mode != RewriteMode::Raw {
+    if mode == RewriteMode::Raw {
+        // Nothing rewrites in Raw: free the model's memory.
+        state.llm.stop_sidecar();
+    } else {
         if cfg.models.active(ModelRole::Llm).is_none() {
             let _ = state.ui.send(UiMsg::Notice(NO_MODEL_NOTICE.into()));
         }
@@ -706,10 +735,27 @@ mod tests {
     }
 
     #[test]
+    fn wait_until_dropped_sees_the_last_ref_go() {
+        let strong = Arc::new(1);
+        let weak = Arc::downgrade(&strong);
+        let poll = Duration::from_millis(5);
+        assert!(!wait_until_dropped(&weak, poll, Duration::from_millis(30)));
+        let holder = Arc::clone(&strong);
+        drop(strong);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(holder);
+        });
+        assert!(wait_until_dropped(&weak, poll, Duration::from_secs(5)));
+        let _ = t.join();
+        assert!(
+            wait_until_dropped(&weak, poll, Duration::ZERO),
+            "already gone"
+        );
+    }
+
+    #[test]
     fn only_the_newest_build_hands_over() {
-        assert!(may_hand_over(3, 3));
-        assert!(!may_hand_over(4, 3), "superseded by a newer request");
-        assert!(!may_hand_over(2, 3));
         let rt = LlmRuntime::default();
         let a = rt.next_generation();
         assert!(rt.is_current(a));

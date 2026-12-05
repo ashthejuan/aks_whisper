@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use aks_audio::{MicConfig, VadConfig};
+use aks_core::config::REWRITE_BUDGET_MS_RANGE;
 use aks_core::{Config, ModelBackend, ModelEntry, ModelRole, PipelineOptions};
 use aks_platform::{InsertMethod as SinkMethod, InsertOptions};
 
@@ -214,7 +215,11 @@ pub fn pipeline_options(cfg: &Config) -> PipelineOptions {
         trailing_space: cfg.insertion.trailing_space,
         prepass: cfg.rewrite.prepass_options(&cfg.stt.language, false),
         rewrite_mode: cfg.rewrite.mode,
-        rewrite_budget: Duration::from_millis(cfg.rewrite.budget_ms),
+        // Clamped: a hand-edited config skips `validate`.
+        rewrite_budget: Duration::from_millis(cfg.rewrite.budget_ms.clamp(
+            *REWRITE_BUDGET_MS_RANGE.start(),
+            *REWRITE_BUDGET_MS_RANGE.end(),
+        )),
         ..PipelineOptions::default()
     }
 }
@@ -620,6 +625,18 @@ mod tests {
         c.ui.sound_cues = true;
         assert!(vad_config(&c).min_speech_ms >= MIN_SPEECH_MS_WITH_CUES);
         assert!(off < MIN_SPEECH_MS_WITH_CUES);
+    }
+
+    #[test]
+    fn hand_edited_budget_is_clamped() {
+        let mut c = Config::default();
+        c.rewrite.budget_ms = u64::MAX;
+        assert_eq!(pipeline_options(&c).rewrite_budget, Duration::from_secs(10));
+        c.rewrite.budget_ms = 0;
+        assert_eq!(
+            pipeline_options(&c).rewrite_budget,
+            Duration::from_millis(300)
+        );
     }
 
     #[test]
