@@ -7,6 +7,8 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::SttOpts;
+use crate::cleanup::{PrepassOptions, Replacement};
+use crate::llm::RewriteMode;
 use crate::models::{ModelBackend, ModelEntry, ModelRole, ModelsConfig};
 
 /// Whole application config. Every field has a default so partial files load.
@@ -19,6 +21,8 @@ pub struct Config {
     pub insertion: InsertionConfig,
     pub ui: UiConfig,
     pub pipeline: PipelineConfig,
+    /// Pre-pass and LLM rewrite settings.
+    pub rewrite: RewriteConfig,
     /// Registered models and the active selection.
     pub models: ModelsConfig,
 }
@@ -152,6 +156,90 @@ impl Default for PipelineConfig {
             min_duration_ms: 250,
         }
     }
+}
+
+/// Allowed range of [`RewriteConfig::budget_ms`].
+pub const REWRITE_BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 300..=10_000;
+/// Largest allowed [`RewriteConfig::keep_loaded_mins`] (24 h).
+pub const REWRITE_KEEP_LOADED_MAX_MINS: u32 = 1440;
+/// Allowed range of [`RewriteConfig::ctx_size`].
+pub const REWRITE_CTX_SIZE_RANGE: std::ops::RangeInclusive<u32> = 1024..=32_768;
+
+/// Pre-pass and LLM rewrite settings (`[rewrite]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RewriteConfig {
+    /// Raw (no LLM), Clean or Structured.
+    pub mode: RewriteMode,
+    /// Time allowed for one rewrite, in milliseconds.
+    pub budget_ms: u64,
+    /// Minutes of idleness before the local LLM server is stopped; 0 = never unload.
+    pub keep_loaded_mins: u32,
+    /// Offload the local LLM to the GPU (`false` = CPU only).
+    pub use_gpu: bool,
+    /// Context window of the local LLM server.
+    pub ctx_size: u32,
+    /// Remove spoken fillers in the deterministic pre-pass.
+    pub remove_fillers: bool,
+    /// Personal dictionary applied by the pre-pass.
+    pub dictionary: Vec<Replacement>,
+}
+
+impl Default for RewriteConfig {
+    fn default() -> Self {
+        Self {
+            mode: RewriteMode::Clean,
+            budget_ms: 2000,
+            keep_loaded_mins: 10,
+            use_gpu: true,
+            ctx_size: 4096,
+            remove_fillers: true,
+            dictionary: Vec::new(),
+        }
+    }
+}
+
+impl RewriteConfig {
+    /// Check the numeric settings; the message is meant for the user.
+    pub fn validate(&self) -> Result<(), String> {
+        if !REWRITE_BUDGET_MS_RANGE.contains(&self.budget_ms) {
+            return Err(format!(
+                "Rewrite time limit must be between {} and {} ms.",
+                REWRITE_BUDGET_MS_RANGE.start(),
+                REWRITE_BUDGET_MS_RANGE.end()
+            ));
+        }
+        if self.keep_loaded_mins > REWRITE_KEEP_LOADED_MAX_MINS {
+            return Err(format!(
+                "Keep-loaded time must be at most {REWRITE_KEEP_LOADED_MAX_MINS} minutes (0 = never unload)."
+            ));
+        }
+        if !REWRITE_CTX_SIZE_RANGE.contains(&self.ctx_size) {
+            return Err(format!(
+                "Context size must be between {} and {} tokens.",
+                REWRITE_CTX_SIZE_RANGE.start(),
+                REWRITE_CTX_SIZE_RANGE.end()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pre-pass options for a transcript in `language` (an `stt.language` value).
+    pub fn prepass_options(&self, language: &str, strip_discourse_markers: bool) -> PrepassOptions {
+        PrepassOptions {
+            remove_fillers: self.remove_fillers,
+            english: is_english(language),
+            strip_discourse_markers,
+            dictionary: self.dictionary.clone(),
+        }
+    }
+}
+
+/// Whether an `stt.language` value means English: `en`, `en-*` or `en_*`, case-insensitive.
+/// `auto` and other languages are not.
+pub fn is_english(language: &str) -> bool {
+    let l = language.trim().to_ascii_lowercase();
+    l == "en" || l.starts_with("en-") || l.starts_with("en_")
 }
 
 /// Directory where the app stores downloaded models (`<data_dir>/models`).
@@ -332,6 +420,74 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_defaults_and_old_config() {
+        let r = RewriteConfig::default();
+        assert_eq!(r.mode, RewriteMode::Clean);
+        assert_eq!(
+            (r.budget_ms, r.keep_loaded_mins, r.ctx_size),
+            (2000, 10, 4096)
+        );
+        assert!(r.use_gpu && r.remove_fillers && r.dictionary.is_empty());
+        assert!(r.validate().is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.toml");
+        std::fs::write(&p, "[stt]\nlanguage = \"en\"\n").unwrap();
+        assert_eq!(Config::load(&p).unwrap().rewrite, r);
+        std::fs::write(
+            &p,
+            "[rewrite]\nmode = \"raw\"\n[[rewrite.dictionary]]\nfrom = \"a\"\nto = \"b\"\n",
+        )
+        .unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.rewrite.mode, RewriteMode::Raw);
+        assert_eq!(c.rewrite.budget_ms, 2000);
+        assert_eq!(c.rewrite.dictionary.len(), 1);
+    }
+
+    #[test]
+    fn rewrite_validate_bounds() {
+        let ok = RewriteConfig::default();
+        let bad = |f: &dyn Fn(&mut RewriteConfig)| {
+            let mut r = ok.clone();
+            f(&mut r);
+            r.validate().is_err()
+        };
+        assert!(bad(&|r| r.budget_ms = 299));
+        assert!(bad(&|r| r.budget_ms = 10_001));
+        assert!(!bad(&|r| r.budget_ms = 300));
+        assert!(!bad(&|r| r.budget_ms = 10_000));
+        assert!(bad(&|r| r.keep_loaded_mins = 1441));
+        assert!(!bad(&|r| r.keep_loaded_mins = 0));
+        assert!(!bad(&|r| r.keep_loaded_mins = 1440));
+        assert!(bad(&|r| r.ctx_size = 1023));
+        assert!(bad(&|r| r.ctx_size = 32_769));
+        assert!(!bad(&|r| r.ctx_size = 1024));
+        assert!(!bad(&|r| r.ctx_size = 32_768));
+    }
+
+    #[test]
+    fn english_detection_and_prepass_options() {
+        for l in ["en", "EN", " en-US ", "en_GB"] {
+            assert!(is_english(l), "{l}");
+        }
+        for l in ["auto", "de", "", "eng", "es-en"] {
+            assert!(!is_english(l), "{l}");
+        }
+        let r = RewriteConfig {
+            remove_fillers: false,
+            dictionary: vec![Replacement {
+                from: "x".into(),
+                to: "y".into(),
+            }],
+            ..RewriteConfig::default()
+        };
+        let p = r.prepass_options("auto", true);
+        assert!(!p.remove_fillers && !p.english && p.strip_discourse_markers);
+        assert_eq!(p.dictionary, r.dictionary);
+        assert!(r.prepass_options("en", false).english);
+    }
 
     #[test]
     fn missing_file_is_default() {

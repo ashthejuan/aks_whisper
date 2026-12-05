@@ -11,7 +11,7 @@ pub mod pipeline;
 pub use cleanup::{PrepassOptions, Replacement, clean_transcript, prepass};
 pub use config::{
     AudioConfig, Config, HotkeyConfig, HotkeyMode, InsertMethod, InsertionConfig, PipelineConfig,
-    SttConfig, UiConfig,
+    RewriteConfig, SttConfig, UiConfig, is_english,
 };
 pub use hotkey::{ModifierKey, Trigger};
 pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode};
@@ -20,6 +20,7 @@ pub use models::{
 };
 pub use pipeline::{
     Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions, PipelineState,
+    RewriteResult,
 };
 
 use std::sync::Arc;

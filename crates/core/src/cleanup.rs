@@ -125,7 +125,8 @@ impl Default for PrepassOptions {
 pub struct Replacement {
     /// Text to find. An entry with no words is ignored.
     pub from: String,
-    /// Replacement, inserted exactly as written.
+    /// Replacement, inserted exactly as written (missing = delete the match).
+    #[serde(default)]
     pub to: String,
 }
 

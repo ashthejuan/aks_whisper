@@ -668,6 +668,7 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
             audio_ms,
             stt_ms,
             total_ms,
+            ..
         } => {
             let chars = text.chars().count();
             tracing::info!(chars, audio_ms, stt_ms, total_ms, "inserted");

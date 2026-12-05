@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::cleanup::clean_transcript;
+use crate::cleanup::{PrepassOptions, clean_transcript, prepass};
 use crate::{
-    AbortFlag, AudioSource, InsertFailure, SAMPLE_RATE, SttEngine, SttOpts, TextSink, Vad,
+    AbortFlag, AudioSource, Fallback, InsertFailure, LlmEngine, RewriteCtx, RewriteMode,
+    SAMPLE_RATE, SttEngine, SttOpts, TextSink, Vad,
 };
 
 /// Pipeline state as shown to the UI. `Cancelled` and `Error` are transient: they are
@@ -22,6 +23,8 @@ pub enum PipelineState {
     Idle,
     Recording,
     Transcribing,
+    /// The LLM is rewriting; only entered when a rewrite is attempted.
+    Rewriting,
     Inserting,
     Cancelled,
     Error(String),
@@ -56,6 +59,8 @@ pub enum Command {
     ReplaceSink(Box<dyn TextSink>),
     /// Swap the voice-activity detector. Deferred while recording.
     ReplaceVad(Box<dyn Vad>),
+    /// Replace (or remove) the LLM engine. Applied immediately, even while recording.
+    SetLlm(Option<Arc<dyn LlmEngine>>),
     /// Update runtime options.
     SetOptions(PipelineOptions),
     /// Stop the worker thread.
@@ -73,6 +78,12 @@ pub struct PipelineOptions {
     pub max_duration: Duration,
     /// Append a space after the inserted text.
     pub trailing_space: bool,
+    /// Deterministic pre-pass applied after `clean_transcript`.
+    pub prepass: PrepassOptions,
+    /// Raw skips the LLM; the others are passed to it.
+    pub rewrite_mode: RewriteMode,
+    /// Time allowed for one LLM rewrite.
+    pub rewrite_budget: Duration,
 }
 
 impl Default for PipelineOptions {
@@ -82,8 +93,25 @@ impl Default for PipelineOptions {
             min_duration: Duration::from_millis(250),
             max_duration: Duration::from_secs(300),
             trailing_space: false,
+            prepass: PrepassOptions::default(),
+            rewrite_mode: RewriteMode::Clean,
+            rewrite_budget: Duration::from_secs(2),
         }
     }
+}
+
+/// What the LLM rewrite step did for a transcript.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RewriteResult {
+    /// Mode is Raw: no rewrite attempted.
+    Off,
+    /// A rewrite was wanted but no LLM engine is set.
+    NoModel,
+    /// The LLM output was inserted.
+    Rewritten { llm_ms: u64 },
+    /// The LLM failed; the pre-passed text was inserted.
+    Fallback { llm_ms: u64, reason: Fallback },
 }
 
 /// Events reported through the `on_event` callback.
@@ -96,6 +124,7 @@ pub enum PipelineEvent {
         audio_ms: u64,
         stt_ms: u64,
         total_ms: u64,
+        rewrite: RewriteResult,
     },
     NoSpeech,
     TooShort,
@@ -140,6 +169,7 @@ impl Pipeline {
         let abort = AbortFlag::new();
         let worker = Worker {
             engine: None,
+            llm: None,
             audio,
             vad,
             sink,
@@ -226,6 +256,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Worker {
     engine: Option<Box<dyn SttEngine>>,
+    llm: Option<Arc<dyn LlmEngine>>,
     audio: Box<dyn AudioSource>,
     vad: Box<dyn Vad>,
     sink: Box<dyn TextSink>,
@@ -313,6 +344,7 @@ impl Worker {
             }
             Command::Cancel => self.on_cancel(),
             Command::SetOptions(o) => self.opts = o,
+            Command::SetLlm(l) => self.llm = l,
             Command::Shutdown => return false,
             swap => {
                 if self.recording_since.is_some() {
@@ -403,6 +435,11 @@ impl Worker {
             Ok(()) => {
                 self.recording_since = Some(Instant::now());
                 self.set_state(PipelineState::Recording);
+                if self.opts.rewrite_mode != RewriteMode::Raw
+                    && let Some(llm) = &self.llm
+                {
+                    let _ = catch_unwind(AssertUnwindSafe(|| llm.prewarm()));
+                }
             }
             Err(e) => self.fail(format!("cannot start recording: {e:#}")),
         }
@@ -465,8 +502,16 @@ impl Worker {
         if self.abort.is_aborted() {
             return Ok(Outcome::Cancelled);
         }
-        let Some(mut text) = clean_transcript(&raw) else {
+        let Some(cleaned) = clean_transcript(&raw) else {
             return Ok(Outcome::NoSpeech);
+        };
+        let pre = prepass(&cleaned, &self.opts.prepass);
+        if pre.trim().is_empty() {
+            return Ok(Outcome::NoSpeech);
+        }
+        let (mut text, rewrite) = match self.rewrite(&pre) {
+            Ok(r) => r,
+            Err(()) => return Ok(Outcome::Cancelled),
         };
         if self.opts.trailing_space {
             text.push(' ');
@@ -488,10 +533,100 @@ impl Worker {
             audio_ms: speech.len() as u64 * 1000 / u64::from(SAMPLE_RATE),
             stt_ms,
             total_ms: millis(started.elapsed()),
+            rewrite,
         });
         Ok(Outcome::Inserted)
     }
 }
+
+impl Worker {
+    /// Run the optional LLM rewrite of the pre-passed text. Any failure yields `pre`;
+    /// `Err(())` means the user cancelled during the rewrite.
+    fn rewrite(&self, pre: &str) -> Result<(String, RewriteResult), ()> {
+        let mode = self.opts.rewrite_mode;
+        if mode == RewriteMode::Raw {
+            return Ok((pre.to_string(), RewriteResult::Off));
+        }
+        let Some(llm) = self.llm.clone() else {
+            return Ok((pre.to_string(), RewriteResult::NoModel));
+        };
+        if self.abort.is_aborted() {
+            return Err(());
+        }
+        self.set_state(PipelineState::Rewriting);
+        let ctx = RewriteCtx {
+            mode,
+            budget: self.opts.rewrite_budget,
+            abort: Some(self.abort.clone()),
+            app: None,
+        };
+        let t = Instant::now();
+        let res = self.run_guarded(llm, pre, ctx)?;
+        let llm_ms = millis(t.elapsed());
+        let reason = match res {
+            Ok(s) if !s.trim().is_empty() => {
+                // Keep leading indentation (formatted output); drop newlines around the text.
+                let s = s.trim_end().trim_start_matches(['\n', '\r']).to_string();
+                return Ok((s, RewriteResult::Rewritten { llm_ms }));
+            }
+            Ok(_) => Fallback::Error("empty".into()),
+            Err(Fallback::Aborted) if self.abort.is_aborted() => return Err(()),
+            Err(e) => e,
+        };
+        tracing::info!(%reason, llm_ms, "LLM rewrite fell back to pre-passed text");
+        Ok((pre.to_string(), RewriteResult::Fallback { llm_ms, reason }))
+    }
+
+    /// Run `llm.rewrite` on a helper thread so a misbehaving engine can neither block the
+    /// paste past `budget + REWRITE_GRACE` nor delay a cancel. `Err(())` = the user
+    /// cancelled. A hung call is left to finish on its own thread; its result is dropped.
+    fn run_guarded(
+        &self,
+        llm: Arc<dyn LlmEngine>,
+        pre: &str,
+        ctx: RewriteCtx,
+    ) -> Result<Result<String, Fallback>, ()> {
+        let limit = ctx.budget + REWRITE_GRACE;
+        let (tx, rx) = mpsc::channel();
+        let text = pre.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("aks-rewrite".into())
+            .spawn(move || {
+                let res = catch_unwind(AssertUnwindSafe(|| llm.rewrite(&text, &ctx)))
+                    .unwrap_or_else(|_| Err(Fallback::Error("panicked".into())));
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawned {
+            return Ok(Err(Fallback::Error(format!(
+                "cannot start rewrite thread: {e}"
+            ))));
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(ABORT_POLL)) {
+                Ok(res) => return Ok(res),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Ok(Err(Fallback::Error("panicked".into())));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.abort.is_aborted() {
+                        return Err(());
+                    }
+                    if left.is_zero() {
+                        tracing::warn!("LLM engine overran its budget; abandoning the call");
+                        return Ok(Err(Fallback::Timeout));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extra time an engine gets past its budget before the pipeline stops waiting for it.
+const REWRITE_GRACE: Duration = Duration::from_millis(500);
+/// How often a waiting rewrite checks for a user cancel.
+const ABORT_POLL: Duration = Duration::from_millis(25);
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -640,13 +775,13 @@ mod tests {
         let e = f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
         match e {
             PipelineEvent::Transcript { text, audio_ms, .. } => {
-                assert_eq!(text, "hello world");
+                assert_eq!(text, "Hello world");
                 assert_eq!(audio_ms, 1000);
             }
             _ => unreachable!(),
         }
         f.wait_state(PipelineState::Idle);
-        assert_eq!(f.sink_log(), ["hello world"]);
+        assert_eq!(f.sink_log(), ["Hello world"]);
         assert_eq!(f.audio_log(), ["start", "stop"]);
         assert_eq!(f.h.state(), PipelineState::Idle);
         f.h.shutdown();
@@ -661,7 +796,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["hi "]);
+        assert_eq!(f.sink_log(), ["Hi "]);
         f.h.shutdown();
     }
 
@@ -725,7 +860,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["ok"]);
+        assert_eq!(f.sink_log(), ["Ok"]);
         f.h.shutdown();
     }
 
@@ -819,7 +954,7 @@ mod tests {
         f.wait_state(PipelineState::Recording);
         f.h.toggle();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["toggled"]);
+        assert_eq!(f.sink_log(), ["Toggled"]);
         f.h.shutdown();
     }
 
@@ -870,7 +1005,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["one", "two"]);
+        assert_eq!(f.sink_log(), ["One", "Two"]);
         assert_eq!(n.load(Ordering::SeqCst), 1);
         // A failing loader reports an error and keeps the old model.
         f.h.send(Command::LoadModel(Box::new(|| Err(anyhow!("corrupt")))));
@@ -908,13 +1043,13 @@ mod tests {
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
         // The old source finished the recording and the old sink got the text.
         assert_eq!(f.audio_log(), ["start", "stop"]);
-        assert_eq!(f.sink_log(), ["a"]);
+        assert_eq!(f.sink_log(), ["A"]);
         f.wait_state(PipelineState::Idle);
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
         assert_eq!(lock(&new_audio).clone(), ["start", "stop"]);
-        assert_eq!(lock(&new_sink).clone(), ["a"]);
+        assert_eq!(lock(&new_sink).clone(), ["A"]);
         f.h.shutdown();
     }
 
@@ -943,7 +1078,7 @@ mod tests {
             e,
             PipelineEvent::InsertFailed {
                 reason: InsertFailure::NoAccessibility,
-                text: "keep me".into()
+                text: "Keep me".into()
             }
         );
         f.wait_state(PipelineState::Idle);
@@ -966,7 +1101,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["still works"]);
+        assert_eq!(f.sink_log(), ["Still works"]);
         f.h.shutdown();
     }
 
@@ -1003,7 +1138,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(f.sink_log(), ["old", "new"]);
+        assert_eq!(f.sink_log(), ["Old", "New"]);
         f.h.shutdown();
     }
 
@@ -1035,7 +1170,7 @@ mod tests {
         while lock(&sink).is_empty() && t.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(lock(&sink).clone(), ["x"]);
+        assert_eq!(lock(&sink).clone(), ["X"]);
         h.shutdown();
     }
 
@@ -1075,7 +1210,7 @@ mod tests {
         f.h.start();
         f.h.stop();
         f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
-        assert_eq!(lock(&new_sink).clone(), ["ok"]);
+        assert_eq!(lock(&new_sink).clone(), ["Ok"]);
         assert!(f.sink_log().is_empty());
         f.h.shutdown();
     }
@@ -1114,6 +1249,322 @@ mod tests {
         assert_eq!(f.audio_log(), ["start", "abort"]);
     }
 
+    type LlmFn = Box<dyn Fn(&str, &RewriteCtx) -> Result<String, Fallback> + Send + Sync>;
+    struct MockLlm {
+        f: LlmFn,
+        prewarms: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl LlmEngine for MockLlm {
+        fn name(&self) -> &str {
+            "mock-llm"
+        }
+        fn rewrite(&self, text: &str, ctx: &RewriteCtx) -> Result<String, Fallback> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.f)(text, ctx)
+        }
+        fn prewarm(&self) {
+            self.prewarms.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct LlmCounters {
+        prewarms: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    fn llm(
+        f: impl Fn(&str, &RewriteCtx) -> Result<String, Fallback> + Send + Sync + 'static,
+    ) -> (Arc<dyn LlmEngine>, LlmCounters) {
+        let prewarms = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let e = MockLlm {
+            f: Box::new(f),
+            prewarms: Arc::clone(&prewarms),
+            calls: Arc::clone(&calls),
+        };
+        (Arc::new(e), LlmCounters { prewarms, calls })
+    }
+
+    fn rewrite_of(e: PipelineEvent) -> RewriteResult {
+        match e {
+            PipelineEvent::Transcript { rewrite, .. } => rewrite,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Dictate once with `engine` set (if any) and return (inserted texts, rewrite result).
+    fn dictate(
+        mode: RewriteMode,
+        engine: Option<Arc<dyn LlmEngine>>,
+        raw: &'static str,
+    ) -> (Vec<String>, RewriteResult) {
+        let mut o = opts(0);
+        o.rewrite_mode = mode;
+        let f = fixture_with(true, false, o);
+        f.load(text_engine(raw));
+        f.h.send(Command::SetLlm(engine));
+        f.h.start();
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        f.wait_state(PipelineState::Idle);
+        let log = f.sink_log();
+        f.h.shutdown();
+        (log, r)
+    }
+
+    #[test]
+    fn raw_mode_skips_engine_but_prepasses() {
+        let (e, c) = llm(|_, _| Ok("SHOULD NOT RUN".into()));
+        let raw = "um hello the the world";
+        let expect = prepass(&clean_transcript(raw).unwrap(), &PrepassOptions::default());
+        let (log, r) = dictate(RewriteMode::Raw, Some(e), raw);
+        assert_eq!(log, [expect]);
+        assert_eq!(r, RewriteResult::Off);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn clean_mode_inserts_rewrite_and_enters_rewriting() {
+        let seen = Arc::new(Mutex::new(None));
+        let s2 = Arc::clone(&seen);
+        let (e, c) = llm(move |text, ctx| {
+            *lock(&s2) = Some((text.to_string(), ctx.mode, ctx.budget, ctx.abort.is_some()));
+            Ok("Rewritten text.".into())
+        });
+        let mut o = opts(0);
+        o.rewrite_budget = Duration::from_millis(1234);
+        let f = fixture_with(true, false, o);
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.start();
+        f.h.stop();
+        f.wait_state(PipelineState::Transcribing);
+        f.wait_state(PipelineState::Rewriting);
+        f.wait_state(PipelineState::Inserting);
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert!(matches!(r, RewriteResult::Rewritten { .. }));
+        assert_eq!(f.sink_log(), ["Rewritten text."]);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 1);
+        let (text, mode, budget, has_abort) = lock(&seen).clone().unwrap();
+        assert_eq!(text, "Hello world");
+        assert_eq!(mode, RewriteMode::Clean);
+        assert_eq!(budget, Duration::from_millis(1234));
+        assert!(has_abort);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn llm_failures_fall_back_to_prepassed_text() {
+        for fb in [
+            Fallback::Timeout,
+            Fallback::Rejected("length_ratio 2.3".into()),
+            Fallback::Unavailable("down".into()),
+        ] {
+            let fb2 = fb.clone();
+            let (e, _) = llm(move |_, _| Err(fb2.clone()));
+            let (log, r) = dictate(RewriteMode::Clean, Some(e), "hello world");
+            assert_eq!(log, ["Hello world"]);
+            match r {
+                RewriteResult::Fallback { reason, .. } => assert_eq!(reason, fb),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blank_llm_output_is_a_fallback() {
+        let (e, _) = llm(|_, _| Ok("  ".into()));
+        let (log, r) = dictate(RewriteMode::Structured, Some(e), "hello world");
+        assert_eq!(log, ["Hello world"]);
+        assert!(
+            matches!(r, RewriteResult::Fallback { reason: Fallback::Error(m), .. } if m == "empty")
+        );
+    }
+
+    #[test]
+    fn panicking_llm_falls_back_and_pipeline_stays_usable() {
+        let (e, _) = llm(|_, _| panic!("boom"));
+        let f = fixture();
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        for _ in 0..2 {
+            f.h.start();
+            f.h.stop();
+            let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+            assert!(matches!(
+                r,
+                RewriteResult::Fallback { reason: Fallback::Error(ref m), .. } if m == "panicked"
+            ));
+            f.wait_state(PipelineState::Idle);
+        }
+        assert_eq!(f.sink_log(), ["Hello world", "Hello world"]);
+        assert_eq!(f.h.state(), PipelineState::Idle);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn hung_llm_is_abandoned_after_budget_and_text_still_pasted() {
+        // Ignores both the budget and the abort flag.
+        let (e, _) = llm(|_, _| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok("late".into())
+        });
+        let mut o = opts(0);
+        o.rewrite_budget = Duration::from_millis(100);
+        let f = fixture_with(true, false, o);
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        let t = Instant::now();
+        f.h.start();
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            t.elapsed()
+        );
+        assert!(matches!(
+            r,
+            RewriteResult::Fallback {
+                reason: Fallback::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(f.sink_log(), ["Hello world"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn cancel_interrupts_a_hung_llm() {
+        let (e, _) = llm(|_, _| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok("late".into())
+        });
+        let f = fixture();
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.start();
+        f.h.stop();
+        f.wait_state(PipelineState::Rewriting);
+        let t = Instant::now();
+        f.h.cancel();
+        f.wait_state(PipelineState::Cancelled);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        f.wait_state(PipelineState::Idle);
+        assert!(f.sink_log().is_empty());
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn rewrite_keeps_indent_and_trailing_space_option() {
+        let (e, _) = llm(|_, _| Ok("\n  - one\n  - two\n\n".into()));
+        let mut o = opts(0);
+        o.trailing_space = true;
+        let f = fixture_with(true, false, o);
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.sink_log(), ["  - one\n  - two "]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn cancel_during_rewrite_inserts_nothing() {
+        let (e, _) = llm(|_, ctx| {
+            let abort = ctx.abort.clone().unwrap();
+            for _ in 0..400 {
+                if abort.is_aborted() {
+                    return Err(Fallback::Aborted);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok("late".into())
+        });
+        let f = fixture();
+        f.load(text_engine("hello world"));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.start();
+        f.h.stop();
+        f.wait_state(PipelineState::Rewriting);
+        f.h.cancel();
+        f.wait_state(PipelineState::Cancelled);
+        f.wait_state(PipelineState::Idle);
+        assert!(f.sink_log().is_empty());
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn no_engine_reports_no_model() {
+        let (log, r) = dictate(RewriteMode::Clean, None, "hello world");
+        assert_eq!(log, ["Hello world"]);
+        assert_eq!(r, RewriteResult::NoModel);
+    }
+
+    #[test]
+    fn blank_prepass_result_is_no_speech() {
+        let f = fixture();
+        f.load(text_engine("um"));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| *e == PipelineEvent::NoSpeech);
+        f.wait_state(PipelineState::Idle);
+        assert!(f.sink_log().is_empty());
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn prewarm_only_when_mode_not_raw_and_engine_set() {
+        let (e, c) = llm(|t, _| Ok(t.to_string()));
+        let f = fixture();
+        f.load(text_engine("hello"));
+        // No engine yet: nothing to prewarm.
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.cancel();
+        f.wait_state(PipelineState::Idle);
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 0);
+        // Engine set, Clean: prewarm on start.
+        f.h.send(Command::SetLlm(Some(Arc::clone(&e))));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
+        f.h.cancel();
+        f.wait_state(PipelineState::Idle);
+        // Raw: no prewarm.
+        let mut o = opts(0);
+        o.rewrite_mode = RewriteMode::Raw;
+        f.h.send(Command::SetOptions(o));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn set_llm_applies_immediately_while_recording_and_none_removes() {
+        let (e, c) = llm(|_, _| Ok("From LLM".into()));
+        let f = fixture();
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.send(Command::SetLlm(Some(e)));
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert!(matches!(r, RewriteResult::Rewritten { .. }));
+        f.wait_state(PipelineState::Idle);
+        f.h.send(Command::SetLlm(None));
+        f.h.start();
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert_eq!(r, RewriteResult::NoModel);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(f.sink_log(), ["From LLM", "Hello"]);
+        f.h.shutdown();
+    }
+
     #[test]
     fn serialization_shape() {
         let j = |e: &PipelineEvent| serde_json::to_string(e).unwrap_or_default();
@@ -1126,5 +1577,36 @@ mod tests {
             r#"{"kind":"state","state":"idle"}"#
         );
         assert_eq!(j(&PipelineEvent::NoSpeech), r#"{"kind":"no_speech"}"#);
+        assert_eq!(
+            j(&PipelineEvent::State(PipelineState::Rewriting)),
+            r#"{"kind":"state","state":"rewriting"}"#
+        );
+        let t = |rewrite| PipelineEvent::Transcript {
+            text: "x".into(),
+            audio_ms: 1,
+            stt_ms: 2,
+            total_ms: 3,
+            rewrite,
+        };
+        assert_eq!(
+            j(&t(RewriteResult::Rewritten { llm_ms: 9 })),
+            r#"{"kind":"transcript","text":"x","audio_ms":1,"stt_ms":2,"total_ms":3,"rewrite":{"kind":"rewritten","llm_ms":9}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RewriteResult::Off).unwrap(),
+            r#"{"kind":"off"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RewriteResult::NoModel).unwrap(),
+            r#"{"kind":"no_model"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&RewriteResult::Fallback {
+                llm_ms: 5,
+                reason: Fallback::Timeout
+            })
+            .unwrap(),
+            r#"{"kind":"fallback","llm_ms":5,"reason":{"kind":"timeout"}}"#
+        );
     }
 }
