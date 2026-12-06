@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod commands;
 mod downloads;
 mod history;
@@ -34,7 +35,8 @@ fn run() -> tauri::Result<()> {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init());
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(autostart::plugin());
     // Non-activating panel for the recording overlay (see `overlay.rs`).
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
@@ -74,6 +76,10 @@ fn run() -> tauri::Result<()> {
             commands::history_retranscribe,
             commands::recent_apps,
             commands::open_history,
+            commands::vocab_preview,
+            commands::default_app_rules,
+            commands::get_autostart,
+            commands::set_autostart,
         ])
         .setup(app::setup)
         .build(tauri::generate_context!())?;

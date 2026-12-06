@@ -15,9 +15,16 @@ pub enum Cue {
     Stop,
 }
 
-/// Play `cue` asynchronously.
-pub fn play(app: &AppHandle, cue: Cue) {
-    imp::play(app, cue);
+/// Play `cue` asynchronously at `volume` (0-100, clamped). Windows ignores the volume:
+/// `MessageBeep` follows the system sound volume and has no per-sound level.
+pub fn play(app: &AppHandle, cue: Cue, volume: u8) {
+    imp::play(app, cue, volume);
+}
+
+/// Map the 0-100 setting to an `NSSound` volume (0.0-1.0).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn gain(volume: u8) -> f32 {
+    f32::from(volume.min(100)) / 100.0
 }
 
 #[cfg(target_os = "macos")]
@@ -28,10 +35,8 @@ mod imp {
 
     use super::Cue;
 
-    /// Quiet enough to be heard without dominating the microphone.
-    const CUE_VOLUME: f32 = 0.35;
-
-    pub fn play(app: &AppHandle, cue: Cue) {
+    pub fn play(app: &AppHandle, cue: Cue, volume: u8) {
+        let gain = super::gain(volume);
         let name = match cue {
             Cue::Start => "Tink",
             Cue::Stop => "Pop",
@@ -40,7 +45,7 @@ mod imp {
         let _ = app.run_on_main_thread(move || {
             if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
                 // `soundNamed` returns a cached instance that stays alive while playing.
-                sound.setVolume(CUE_VOLUME);
+                sound.setVolume(gain);
                 let _ = sound.play();
             }
         });
@@ -55,7 +60,7 @@ mod imp {
 
     use super::Cue;
 
-    pub fn play(_app: &AppHandle, cue: Cue) {
+    pub fn play(_app: &AppHandle, cue: Cue, _volume: u8) {
         let kind = match cue {
             Cue::Start => MB_OK,
             Cue::Stop => MB_ICONASTERISK,
@@ -71,5 +76,18 @@ mod imp {
 
     use super::Cue;
 
-    pub fn play(_app: &AppHandle, _cue: Cue) {}
+    pub fn play(_app: &AppHandle, _cue: Cue, _volume: u8) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gain;
+
+    #[test]
+    fn volume_maps_and_clamps() {
+        assert_eq!(gain(0), 0.0);
+        assert!((gain(35) - 0.35).abs() < 1e-6);
+        assert_eq!(gain(100), 1.0);
+        assert_eq!(gain(255), 1.0);
+    }
 }

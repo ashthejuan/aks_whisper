@@ -10,7 +10,10 @@
 use std::time::Duration;
 
 use aks_core::history::HistoryEntry;
-use aks_core::{Command, Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode};
+use aks_core::{
+    AppRule, AppStylesConfig, Command, Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode,
+    VocabPrompt,
+};
 use aks_platform::permissions::{self, Permission, PermissionState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -497,6 +500,29 @@ pub async fn recent_apps(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
     Ok(apps)
 }
 
+/// The prompt the speech model will get for these (possibly unsaved) vocabulary inputs.
+#[tauri::command]
+pub async fn vocab_preview(initial_prompt: String, words: Vec<String>) -> CmdResult<VocabPrompt> {
+    Ok(aks_core::build_prompt(&initial_prompt, &words))
+}
+
+/// The built-in per-app rules, for "Restore defaults".
+#[tauri::command]
+pub async fn default_app_rules() -> CmdResult<Vec<AppRule>> {
+    Ok(AppStylesConfig::default().rules)
+}
+
+/// Whether the OS will start the app at login (the OS registration is the truth).
+#[tauri::command]
+pub async fn get_autostart(app: AppHandle) -> CmdResult<bool> {
+    crate::autostart::is_enabled(&app)
+}
+
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<()> {
+    crate::autostart::set_enabled(&app, enabled)
+}
+
 #[tauri::command]
 pub async fn open_onboarding(app: AppHandle) -> CmdResult<()> {
     window::open_onboarding(&app).map_err(|e| e.to_string())
@@ -505,6 +531,38 @@ pub async fn open_onboarding(app: AppHandle) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocab_preview_shape() {
+        let v = serde_json::to_value(aks_core::build_prompt("Hi.", &["Qwen".to_string()])).unwrap();
+        assert_eq!(v["prompt"], "Hi. Qwen.");
+        assert_eq!(v["dropped"], 0);
+        assert!(v["chars"].is_u64());
+        let none = serde_json::to_value(aks_core::build_prompt("", &[])).unwrap();
+        assert!(none["prompt"].is_null());
+    }
+
+    #[test]
+    fn history_view_shape() {
+        let v = serde_json::to_value(HistoryView {
+            entries: vec![],
+            enabled: true,
+            keep_audio: false,
+            current_model: None,
+        })
+        .unwrap();
+        assert_eq!(v["entries"], serde_json::json!([]));
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["keep_audio"], false);
+        assert!(v["current_model"].is_null());
+    }
+
+    #[test]
+    fn default_rules_serialize_as_app_mode() {
+        let v = serde_json::to_value(AppStylesConfig::default().rules).unwrap();
+        assert_eq!(v[0]["mode"], "raw");
+        assert!(v[0]["app"].is_string());
+    }
 
     #[test]
     fn permission_names() {

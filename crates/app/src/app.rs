@@ -806,9 +806,9 @@ fn is_busy(s: &PipelineState) -> bool {
 
 /// Apply one pipeline event to the status; play cues; manage the Escape fallback.
 fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
-    let (cues, history_on) = {
+    let (cues, volume, history_on) = {
         let cfg = lock(&state.config);
-        (cfg.ui.sound_cues, cfg.history.enabled)
+        (cfg.ui.sound_cues, cfg.ui.sound_volume, cfg.history.enabled)
     };
     if history_on && let Some((entry, speech)) = history::entry_from_event(&ev, history::now_ms()) {
         state.history.send(HistoryMsg::Record(entry, speech));
@@ -823,11 +823,11 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
                     // A recording got past the secure-input check: re-evaluate the problem.
                     recheck_problem(state);
                     if cues {
-                        sound::play(app, Cue::Start);
+                        sound::play(app, Cue::Start, volume);
                     }
                 }
                 PipelineState::Transcribing if cues && prev == PipelineState::Recording => {
-                    sound::play(app, Cue::Stop)
+                    sound::play(app, Cue::Stop, volume)
                 }
                 PipelineState::Error(m) => {
                     tracing::warn!("pipeline error: {m}");

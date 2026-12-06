@@ -36,6 +36,29 @@
         </div>
       </section>
 
+      <section class="chapter" aria-labelledby="h-vocab" id="vocab-chapter">
+        <h2 id="h-vocab">Vocabulary</h2>
+        <div class="field">
+          <label for="vocab-words">Words</label>
+          <textarea id="vocab-words" rows="4" spellcheck="false" autocomplete="off" placeholder="Kubernetes&#10;Qwen"
+            aria-describedby="vocab-meter vocab-hint"></textarea>
+          <p class="msg" id="vocab-meter" aria-live="polite"></p>
+          <p class="hint" id="vocab-hint">One name or term per line. They are given to the speech model as a hint so it spells them correctly. The hint is limited in length; words that do not fit are left out, starting from the end.</p>
+        </div>
+        <div class="field">
+          <label for="initial-prompt">Context sentence</label>
+          <input type="text" id="initial-prompt" spellcheck="false" autocomplete="off" aria-describedby="initial-prompt-hint" />
+          <p class="hint" id="initial-prompt-hint">Optional. A sentence in your usual style, such as "Meeting notes about the Kubernetes rollout." It is placed before the words.</p>
+        </div>
+        <div class="field">
+          <label for="rewrite-dict">Replacements</label>
+          <textarea id="rewrite-dict" rows="4" spellcheck="false" autocomplete="off" placeholder="aks whisper => aks_whisper"
+            aria-describedby="rewrite-dict-msg rewrite-dict-hint"></textarea>
+          <p class="msg" id="rewrite-dict-msg" aria-live="polite"></p>
+          <p class="hint" id="rewrite-dict-hint">One replacement per line, written <code>heard =&gt; written</code>. They apply in every mode, including Raw, and are checked again after an AI rewrite. Use them for terms that are still misheard.</p>
+        </div>
+      </section>
+
       <section class="chapter" aria-labelledby="h-rewrite" id="rewrite-chapter">
         <h2 id="h-rewrite">Rewrite</h2>
         <div class="rw-status" id="rw-status" hidden>
@@ -85,12 +108,24 @@
           <label for="rewrite-fillers">Remove filler words</label>
           <p class="hint" id="rewrite-fillers-hint">Drops words such as "um" and "uh" during basic cleanup.</p>
         </div>
-        <div class="field">
-          <label for="rewrite-dict">Dictionary</label>
-          <textarea id="rewrite-dict" rows="4" spellcheck="false" autocomplete="off" placeholder="aks whisper => aks_whisper"
-            aria-describedby="rewrite-dict-msg rewrite-dict-hint"></textarea>
-          <p class="msg" id="rewrite-dict-msg" aria-live="polite"></p>
-          <p class="hint" id="rewrite-dict-hint">One replacement per line, written <code>heard =&gt; written</code>. Use it for names and terms that are often misheard.</p>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-apps" id="apps-chapter">
+        <h2 id="h-apps">Per-app modes</h2>
+        <div class="field check">
+          <input type="checkbox" id="apps-enabled" aria-describedby="apps-enabled-hint" />
+          <label for="apps-enabled">Use per-app modes</label>
+          <p class="hint" id="apps-enabled-hint">Choose the rewrite mode by the app you are dictating into. The first matching rule wins; other apps use the mode above. Terminals and code editors start as Raw so commands are not rewritten.</p>
+        </div>
+        <div class="field" id="apps-rules-field">
+          <div class="rules" id="apps-rules" role="list"></div>
+          <p class="msg" id="apps-msg" aria-live="polite"></p>
+          <div class="row">
+            <button type="button" id="apps-add">Add rule</button>
+            <button type="button" class="quiet" id="apps-reset">Restore defaults</button>
+          </div>
+          <p class="hint">Use the app's bundle id on macOS (such as <code>com.apple.Terminal</code>) or its program name on Windows (such as <code>Code.exe</code>). End with <code>*</code> to match a prefix, as in <code>com.jetbrains.*</code>. Apps you have dictated into are suggested. Raw mode still capitalises the first letter.</p>
+          <datalist id="apps-suggest"></datalist>
         </div>
       </section>
 
@@ -169,12 +204,79 @@
         </div>
       </section>
 
-      <section class="chapter" aria-labelledby="h-feedback">
-        <h2 id="h-feedback">Feedback</h2>
+      <section class="chapter" aria-labelledby="h-history" id="history-chapter">
+        <h2 id="h-history">History</h2>
+        <div class="field check">
+          <input type="checkbox" id="history-enabled" aria-describedby="history-enabled-hint" />
+          <label for="history-enabled">Keep a history</label>
+          <p class="hint" id="history-enabled-hint">Dictations are saved on this computer as plain text, so anyone with access to your account can read them. Turning this off keeps what is already saved.</p>
+        </div>
+        <div class="field">
+          <label for="history-max">Keep the last</label>
+          <div class="row">
+            <input type="number" id="history-max" min="1" max="1000" step="1" aria-describedby="history-max-msg" />
+            <span class="unit">dictations</span>
+          </div>
+          <p class="msg" id="history-max-msg"></p>
+        </div>
+        <div class="field">
+          <label for="history-days">Delete entries older than</label>
+          <div class="row">
+            <input type="number" id="history-days" min="0" max="3650" step="1" aria-describedby="history-days-msg history-days-hint" />
+            <span class="unit">days</span>
+          </div>
+          <p class="msg" id="history-days-msg"></p>
+          <p class="hint" id="history-days-hint">0 keeps entries until the count limit removes them.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="history-audio" aria-describedby="history-audio-hint" />
+          <label for="history-audio">Keep audio for re-transcription</label>
+          <p class="hint" id="history-audio-hint">Saves each recording so you can transcribe it again with another model. Uses disk space, about 4 MB for a minute of speech.</p>
+        </div>
+        <div class="field">
+          <div class="row">
+            <button type="button" id="history-open">Open history…</button>
+            <button type="button" id="history-clear">Clear history…</button>
+          </div>
+          <p class="msg" id="history-clear-msg" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section class="chapter" aria-labelledby="h-system" id="system-chapter">
+        <h2 id="h-system">System</h2>
+        <div class="field check">
+          <input type="checkbox" id="autostart" aria-describedby="autostart-msg autostart-hint" />
+          <label for="autostart">Start at login</label>
+          <p class="msg" id="autostart-msg" role="status" aria-live="polite"></p>
+          <p class="hint" id="autostart-hint">Applies immediately. It does not wait for Save. A development build registers the development binary.</p>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="overlay-enabled" aria-describedby="overlay-hint" />
+          <label for="overlay-enabled">Show the recording pill</label>
+          <p class="hint" id="overlay-hint">A small indicator while you dictate. It never takes focus from the app you are typing into.</p>
+        </div>
+        <div class="field" id="overlay-position-field">
+          <span class="label" id="overlay-position-label">Pill position</span>
+          <fieldset class="segmented" role="radiogroup" aria-labelledby="overlay-position-label">
+            <input type="radio" name="overlay-position" id="overlay-pos-bottom" value="bottom_center" />
+            <label for="overlay-pos-bottom">Bottom</label>
+            <input type="radio" name="overlay-position" id="overlay-pos-top" value="top_center" />
+            <label for="overlay-pos-top">Top</label>
+            <input type="radio" name="overlay-position" id="overlay-pos-cursor" value="near_cursor" />
+            <label for="overlay-pos-cursor">Near cursor</label>
+          </fieldset>
+        </div>
         <div class="field check">
           <input type="checkbox" id="sound-cues" aria-describedby="sound-cues-hint" />
           <label for="sound-cues">Play sounds when recording starts and stops</label>
           <p class="hint" id="sound-cues-hint">Short system sounds. The tray icon always shows the current state.</p>
+        </div>
+        <div class="field" id="sound-volume-field">
+          <label for="sound-volume">Sound volume</label>
+          <div class="row">
+            <input type="range" id="sound-volume" min="0" max="100" step="5" aria-describedby="sound-volume-value" />
+            <output class="unit" id="sound-volume-value" for="sound-volume"></output>
+          </div>
         </div>
         <div class="field" id="permissions-field" hidden>
           <button type="button" id="open-permissions">Review permissions…</button>
