@@ -61,6 +61,8 @@ pub enum UiMsg {
     MicError(Option<String>),
     /// Status changed elsewhere; re-render.
     Refresh,
+    /// A fresh input device list from the `aks-devices` thread.
+    Devices(Vec<String>),
     /// Rebuild the tray's Recent and Microphone submenus (a click may have toggled a check).
     RebuildMenus,
 }
@@ -679,6 +681,7 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
     };
     let mut notice_seq = 0u64;
     let mut menus = MenuSync::default();
+    spawn_device_lister(app, tx);
     let mut last_check = Instant::now();
     loop {
         let received = match rx.recv_timeout(RECHECK_EVERY) {
@@ -727,6 +730,7 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
             }
             UiMsg::MicError(e) => lock(&state.status).mic_error = e,
             UiMsg::Refresh => {}
+            UiMsg::Devices(d) => menus.devices = d,
             UiMsg::RebuildMenus => tray.invalidate_menus(),
         }
         sync_menus(app, &state, tray, &mut menus);
@@ -750,13 +754,43 @@ const RECENT_COUNT: usize = 5;
 #[derive(Default)]
 struct MenuSync {
     devices: Vec<String>,
-    devices_at: Option<Instant>,
     fallback: FallbackTracker,
 }
 
-/// Keep the submenus and microphone notices current. Cheap when nothing changed: the
-/// device list is re-read at most every [`DEVICE_REFRESH_EVERY`] and only while idle, and
-/// a submenu is rebuilt (on the main thread) only when its content differs.
+/// Re-list input devices every [`DEVICE_REFRESH_EVERY`] while the pipeline is idle, on a
+/// dedicated thread: CoreAudio enumeration can block for a while (Bluetooth headsets) and
+/// must not delay the overlay or tray. One thread, so at most one listing is ever in flight;
+/// results go to the UI thread as [`UiMsg::Devices`].
+fn spawn_device_lister(app: &AppHandle, tx: &UiSender) {
+    let app = app.clone();
+    let tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("aks-devices".into())
+        .spawn(move || {
+            loop {
+                let idle = app
+                    .try_state::<AppState>()
+                    .is_some_and(|s| lock(&s.status).pipeline == PipelineState::Idle);
+                if idle {
+                    match aks_audio::list_input_devices() {
+                        Ok(d) => {
+                            if tx.send(UiMsg::Devices(d)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => tracing::debug!("listing input devices failed: {e:#}"),
+                    }
+                }
+                std::thread::sleep(DEVICE_REFRESH_EVERY);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the device listing thread: {e}");
+    }
+}
+
+/// Keep the submenus and microphone notices current. Cheap when nothing changed: a
+/// submenu is rebuilt (on the main thread) only when its content differs.
 fn sync_menus(app: &AppHandle, state: &AppState, tray: &Tray, menus: &mut MenuSync) {
     let recent = state
         .history
@@ -770,17 +804,6 @@ fn sync_menus(app: &AppHandle, state: &AppState, tray: &Tray, menus: &mut MenuSy
         .unwrap_or_default();
     tray.sync_recent(app, recent);
 
-    let idle = lock(&state.status).pipeline == PipelineState::Idle;
-    let stale = menus
-        .devices_at
-        .is_none_or(|t| t.elapsed() >= DEVICE_REFRESH_EVERY);
-    if idle && stale {
-        menus.devices_at = Some(Instant::now());
-        match aks_audio::list_input_devices() {
-            Ok(d) => menus.devices = d,
-            Err(e) => tracing::debug!("listing input devices failed: {e:#}"),
-        }
-    }
     let configured = lock(&state.config).audio.device.clone();
     tray.sync_mics(
         app,

@@ -5,8 +5,9 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aks_core::fsutil::{create_private_dir_all, create_private_file};
 use aks_core::history::{HistoryEntry, HistoryStore, history_dir};
 use aks_core::{PipelineEvent, SAMPLE_RATE, SpeechAudio};
 use tauri::{AppHandle, Emitter, Manager};
@@ -16,6 +17,9 @@ use crate::{llm, window};
 
 /// Event sent to the history window after any change.
 pub const HISTORY_CHANGED: &str = "history-changed";
+
+/// How often the history worker re-applies retention while nothing else happens.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// Work for the history thread.
 pub enum HistoryMsg {
@@ -61,7 +65,13 @@ pub fn spawn_worker(app: &AppHandle, rx: Receiver<HistoryMsg>) {
     let spawned = std::thread::Builder::new()
         .name("aks-history".into())
         .spawn(move || {
-            while let Ok(msg) = rx.recv() {
+            loop {
+                // Wake hourly even when idle so age-based retention keeps applying.
+                let msg = match rx.recv_timeout(PRUNE_EVERY) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => HistoryMsg::Prune,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let Some(state) = app.try_state::<AppState>() else {
                     continue;
                 };
@@ -92,11 +102,11 @@ fn handle_msg(state: &AppState, msg: HistoryMsg) -> bool {
             if let Some(speech) = speech.filter(|_| cfg.keep_audio) {
                 let dir = lock(&store).audio_dir();
                 let name = format!("{}.wav", entry.id);
-                let saved = std::fs::create_dir_all(&dir)
+                let path = dir.join(&name);
+                let saved = create_private_dir_all(&dir)
+                    .and_then(|()| create_private_file(&path))
                     .map_err(anyhow::Error::from)
-                    .and_then(|()| {
-                        aks_audio::wav::write_wav(dir.join(&name), &speech.0, SAMPLE_RATE)
-                    });
+                    .and_then(|()| aks_audio::wav::write_wav(&path, &speech.0, SAMPLE_RATE));
                 match saved {
                     Ok(()) => entry.audio = Some(name),
                     Err(e) => tracing::warn!("cannot keep audio for history: {e:#}"),

@@ -114,7 +114,7 @@ pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
             || old.rewrite.dictionary != new.rewrite.dictionary
             || old.vocabulary != new.vocabulary
             || old.apps != new.apps
-            || old.history.keep_audio != new.history.keep_audio,
+            || keeps_audio(old) != keeps_audio(new),
         hotkey: old.hotkey != new.hotkey,
         vad: old.ui.sound_cues != new.ui.sound_cues,
         llm: llm_changed(old, new),
@@ -122,6 +122,11 @@ pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
         history: old.history != new.history,
         overlay: old.ui.overlay != new.ui.overlay,
     }
+}
+
+/// Whether the pipeline attaches recorded speech to its events (history on and keeping audio).
+fn keeps_audio(cfg: &Config) -> bool {
+    cfg.history.enabled && cfg.history.keep_audio
 }
 
 /// Whether the rewrite engine must be rebuilt: the active LLM entry (see [`entry_changed`]),
@@ -237,7 +242,7 @@ pub fn pipeline_options(cfg: &Config) -> PipelineOptions {
             *REWRITE_BUDGET_MS_RANGE.end(),
         )),
         apps: cfg.apps.clone(),
-        keep_audio: cfg.history.enabled && cfg.history.keep_audio,
+        keep_audio: keeps_audio(cfg),
         ..PipelineOptions::default()
     }
 }
@@ -725,6 +730,19 @@ mod tests {
             ..Changes::default()
         };
         check(&|c| c.history.enabled = false, hist);
+        // Turning history off while keeping audio stops the pipeline attaching speech.
+        let mut keeping = base.clone();
+        keeping.history.keep_audio = true;
+        let mut off = keeping.clone();
+        off.history.enabled = false;
+        assert_eq!(
+            diff(&keeping, &off, None),
+            Changes {
+                options: true,
+                history: true,
+                ..Changes::default()
+            }
+        );
         check(&|c| c.history.max_entries = 5, hist);
         check(&|c| c.history.max_days = 0, hist);
         check(&|c| c.ui.sound_volume = 80, Changes::default());

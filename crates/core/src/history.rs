@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{HistoryConfig, data_dir};
-use crate::fsutil::write_atomic;
+use crate::fsutil::{create_private_dir_all, write_atomic};
 use crate::llm::RewriteMode;
 
 const FILE_NAME: &str = "history.json";
@@ -206,6 +206,7 @@ impl HistoryStore {
             entries: self.entries.clone(),
         })
         .context("cannot encode history")?;
+        let _ = create_private_dir_all(&self.dir);
         write_atomic(&self.dir.join(FILE_NAME), &bytes)
     }
 }
