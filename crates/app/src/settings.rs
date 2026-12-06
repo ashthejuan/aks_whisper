@@ -233,6 +233,8 @@ pub fn pipeline_options(cfg: &Config) -> PipelineOptions {
             *REWRITE_BUDGET_MS_RANGE.start(),
             *REWRITE_BUDGET_MS_RANGE.end(),
         )),
+        apps: cfg.apps.clone(),
+        keep_audio: cfg.history.enabled && cfg.history.keep_audio,
         ..PipelineOptions::default()
     }
 }

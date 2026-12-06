@@ -371,6 +371,9 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = events.send(UiMsg::Pipeline(ev));
         },
     );
+    pipeline.send(Command::SetAppProbe(Some(Arc::new(
+        aks_platform::frontmost_app,
+    ))));
     tracing::info!("pipeline started");
     let hotkey_ctx = HotkeyCtx::new(pipeline.clone(), config.hotkey.mode, ui_tx.clone());
     let (tray, mode_menu) = Tray::build(&handle, config.rewrite.mode)?;
@@ -715,12 +718,17 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
                 lock(&state.hotkeys).set_escape_fallback(is_busy(&new));
             }
         }
+        PipelineEvent::Started { app, mode } => {
+            // Hook for the overlay (T6); the app id is not logged beyond debug.
+            tracing::debug!(?app, ?mode, "recording started");
+        }
         PipelineEvent::Transcript {
             text,
             audio_ms,
             stt_ms,
             total_ms,
             rewrite,
+            ..
         } => {
             let chars = text.chars().count();
             let (kind, llm_ms, reason) = llm::describe(&rewrite);
@@ -740,7 +748,7 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
             // Insertion worked, so whatever blocked it before is gone.
             s.insert_problem = None;
         }
-        PipelineEvent::InsertFailed { reason, text } => {
+        PipelineEvent::InsertFailed { reason, text, .. } => {
             tracing::warn!(%reason, chars = text.chars().count(), "insertion failed");
             *lock(&state.last_text) = Some(text);
             match reason {

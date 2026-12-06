@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::cleanup::{PrepassOptions, clean_transcript, prepass};
+use crate::cleanup::{PrepassOptions, apply_replacements, clean_transcript, prepass};
+use crate::config::AppStylesConfig;
 use crate::{
     AbortFlag, AudioSource, Fallback, InsertFailure, LlmEngine, RewriteCtx, RewriteMode,
     SAMPLE_RATE, SttEngine, SttOpts, TextSink, Vad,
@@ -28,6 +29,19 @@ pub enum PipelineState {
     Inserting,
     Cancelled,
     Error(String),
+}
+
+/// Reports the frontmost app (bundle id / exe name) when a recording starts.
+pub type AppProbe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// 16 kHz mono speech kept for history. `Debug` prints only the length, never samples.
+#[derive(Clone, PartialEq)]
+pub struct SpeechAudio(pub Arc<[f32]>);
+
+impl std::fmt::Debug for SpeechAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SpeechAudio({} samples)", self.0.len())
+    }
 }
 
 /// Loads an STT engine on the worker thread.
@@ -63,6 +77,15 @@ pub enum Command {
     SetLlm(Option<Arc<dyn LlmEngine>>),
     /// Update runtime options.
     SetOptions(PipelineOptions),
+    /// Set (or remove) the frontmost-app probe. Applied immediately.
+    SetAppProbe(Option<AppProbe>),
+    /// Transcribe `pcm` (16 kHz mono) with the loaded engine, clean it up and reply. Never
+    /// inserts, emits no events and does not change the state. Answers `Err("busy")` unless
+    /// idle and `Err("no speech model loaded")` without an engine; it is not deferred.
+    Retranscribe {
+        pcm: Arc<[f32]>,
+        reply: Sender<Result<String, String>>,
+    },
     /// Stop the worker thread.
     Shutdown,
 }
@@ -84,6 +107,10 @@ pub struct PipelineOptions {
     pub rewrite_mode: RewriteMode,
     /// Time allowed for one LLM rewrite.
     pub rewrite_budget: Duration,
+    /// Per-app mode rules; they override `rewrite_mode` for the app focused at hotkey-down.
+    pub apps: AppStylesConfig,
+    /// Attach the recorded speech to the `Transcript` / `InsertFailed` events (for history).
+    pub keep_audio: bool,
 }
 
 impl Default for PipelineOptions {
@@ -96,6 +123,11 @@ impl Default for PipelineOptions {
             prepass: PrepassOptions::default(),
             rewrite_mode: RewriteMode::Clean,
             rewrite_budget: Duration::from_secs(2),
+            apps: AppStylesConfig {
+                enabled: false,
+                rules: Vec::new(),
+            },
+            keep_audio: false,
         }
     }
 }
@@ -119,12 +151,25 @@ pub enum RewriteResult {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PipelineEvent {
     State(PipelineState),
+    /// A recording began. Emitted just before `State(Recording)`; carries the frontmost app
+    /// captured at hotkey-down and the mode resolved for it.
+    Started {
+        app: Option<String>,
+        mode: RewriteMode,
+    },
     Transcript {
         text: String,
+        /// The cleaned STT output, before the pre-pass and the rewrite.
+        raw: String,
+        app: Option<String>,
+        /// The mode used (global mode, or a per-app override).
+        mode: RewriteMode,
         audio_ms: u64,
         stt_ms: u64,
         total_ms: u64,
         rewrite: RewriteResult,
+        #[serde(skip)]
+        speech: Option<SpeechAudio>,
     },
     NoSpeech,
     TooShort,
@@ -142,6 +187,12 @@ pub enum PipelineEvent {
     InsertFailed {
         reason: InsertFailure,
         text: String,
+        raw: String,
+        app: Option<String>,
+        mode: RewriteMode,
+        audio_ms: u64,
+        #[serde(skip)]
+        speech: Option<SpeechAudio>,
     },
 }
 
@@ -180,6 +231,8 @@ impl Pipeline {
             busy_until: Instant::now(),
             deferred: Vec::new(),
             recording_since: None,
+            probe: None,
+            session: Session::default(),
         };
         let join = std::thread::Builder::new()
             .name("aks-pipeline".into())
@@ -269,6 +322,16 @@ struct Worker {
     recording_since: Option<Instant>,
     /// Engine/audio/sink swaps received while recording; applied on return to idle.
     deferred: Vec<Command>,
+    probe: Option<AppProbe>,
+    /// App and mode captured when the current recording started.
+    session: Session,
+}
+
+/// Per-recording context fixed at hotkey-down.
+#[derive(Default)]
+struct Session {
+    app: Option<String>,
+    mode: RewriteMode,
 }
 
 /// What a finished stop-handling produced.
@@ -345,6 +408,17 @@ impl Worker {
             Command::Cancel => self.on_cancel(),
             Command::SetOptions(o) => self.opts = o,
             Command::SetLlm(l) => self.llm = l,
+            Command::SetAppProbe(p) => self.probe = p,
+            Command::Retranscribe { pcm, reply } => {
+                let busy = *lock(&self.state) != PipelineState::Idle;
+                let res = self.retranscribe(&pcm);
+                if !busy {
+                    // STT ran on this thread: hotkey presses queued meanwhile are stale,
+                    // like those sent during a dictation (they would start a late recording).
+                    self.busy_until = Instant::now();
+                }
+                let _ = reply.send(res);
+            }
             Command::Shutdown => return false,
             swap => {
                 if self.recording_since.is_some() {
@@ -431,11 +505,22 @@ impl Worker {
             return;
         }
         self.abort.reset();
+        // Before the mic opens or any state/overlay change, so nothing of ours can be the answer.
+        let app = self.probe_app();
+        let mode = self
+            .opts
+            .apps
+            .resolve(app.as_deref(), self.opts.rewrite_mode);
+        self.session = Session { app, mode };
         match self.audio.start() {
             Ok(()) => {
                 self.recording_since = Some(Instant::now());
+                self.emit(PipelineEvent::Started {
+                    app: self.session.app.clone(),
+                    mode,
+                });
                 self.set_state(PipelineState::Recording);
-                if self.opts.rewrite_mode != RewriteMode::Raw
+                if mode != RewriteMode::Raw
                     && let Some(llm) = &self.llm
                 {
                     let _ = catch_unwind(AssertUnwindSafe(|| llm.prewarm()));
@@ -443,6 +528,34 @@ impl Worker {
             }
             Err(e) => self.fail(format!("cannot start recording: {e:#}")),
         }
+    }
+
+    /// Ask the probe for the frontmost app; a panicking probe means "unknown".
+    fn probe_app(&self) -> Option<String> {
+        let probe = self.probe.as_ref()?;
+        let t = Instant::now();
+        let app = catch_unwind(AssertUnwindSafe(|| probe())).unwrap_or(None);
+        // It runs before the mic opens; a slow probe delays the recording start.
+        if t.elapsed() > Duration::from_millis(50) {
+            tracing::warn!(ms = millis(t.elapsed()), "frontmost-app probe was slow");
+        }
+        app
+    }
+
+    fn retranscribe(&self, pcm: &[f32]) -> Result<String, String> {
+        if *lock(&self.state) != PipelineState::Idle || self.recording_since.is_some() {
+            return Err("busy".into());
+        }
+        let engine = self.engine.as_ref().ok_or("no speech model loaded")?;
+        let opts = SttOpts {
+            abort: None,
+            ..self.opts.stt.clone()
+        };
+        let raw = engine
+            .transcribe(pcm, &opts)
+            .map_err(|e| format!("{e:#}"))?;
+        let cleaned = clean_transcript(&raw).ok_or("no speech detected")?;
+        Ok(prepass(&cleaned, &self.opts.prepass))
     }
 
     fn on_cancel(&mut self) {
@@ -509,6 +622,7 @@ impl Worker {
         if pre.trim().is_empty() {
             return Ok(Outcome::NoSpeech);
         }
+        let kept = self.opts.keep_audio.then(|| SpeechAudio(Arc::from(speech)));
         let (mut text, rewrite) = match self.rewrite(&pre) {
             Ok(r) => r,
             Err(()) => return Ok(Outcome::Cancelled),
@@ -520,17 +634,27 @@ impl Worker {
             return Ok(Outcome::Cancelled);
         }
         self.set_state(PipelineState::Inserting);
+        let audio_ms = speech.len() as u64 * 1000 / u64::from(SAMPLE_RATE);
         // Not cancellable once started: a paste in flight cannot be recalled.
         if let Err(e) = self.sink.insert(&text) {
             self.emit(PipelineEvent::InsertFailed {
                 reason: InsertFailure::classify(&e),
                 text: text.trim_end().to_string(),
+                raw: cleaned,
+                app: self.session.app.clone(),
+                mode: self.session.mode,
+                audio_ms,
+                speech: kept,
             });
             return Ok(Outcome::InsertFailed);
         }
         self.emit(PipelineEvent::Transcript {
             text: text.trim_end().to_string(),
-            audio_ms: speech.len() as u64 * 1000 / u64::from(SAMPLE_RATE),
+            raw: cleaned,
+            app: self.session.app.clone(),
+            mode: self.session.mode,
+            speech: kept,
+            audio_ms,
             stt_ms,
             total_ms: millis(started.elapsed()),
             rewrite,
@@ -543,7 +667,7 @@ impl Worker {
     /// Run the optional LLM rewrite of the pre-passed text. Any failure yields `pre`;
     /// `Err(())` means the user cancelled during the rewrite.
     fn rewrite(&self, pre: &str) -> Result<(String, RewriteResult), ()> {
-        let mode = self.opts.rewrite_mode;
+        let mode = self.session.mode;
         if mode == RewriteMode::Raw {
             return Ok((pre.to_string(), RewriteResult::Off));
         }
@@ -558,7 +682,7 @@ impl Worker {
             mode,
             budget: self.opts.rewrite_budget,
             abort: Some(self.abort.clone()),
-            app: None,
+            app: self.session.app.clone(),
         };
         let t = Instant::now();
         let res = self.run_guarded(llm, pre, ctx)?;
@@ -567,6 +691,8 @@ impl Worker {
             Ok(s) if !s.trim().is_empty() => {
                 // Keep leading indentation (formatted output); drop newlines around the text.
                 let s = s.trim_end().trim_start_matches(['\n', '\r']).to_string();
+                // The model may have undone a replacement rule; re-apply them.
+                let s = apply_replacements(&s, &self.opts.prepass.dictionary);
                 return Ok((s, RewriteResult::Rewritten { llm_ms }));
             }
             Ok(_) => Fallback::Error("empty".into()),
@@ -1086,7 +1212,12 @@ mod tests {
             e,
             PipelineEvent::InsertFailed {
                 reason: InsertFailure::NoAccessibility,
-                text: "Keep me".into()
+                text: "Keep me".into(),
+                raw: "keep me".into(),
+                app: None,
+                mode: RewriteMode::Clean,
+                audio_ms: 1000,
+                speech: None,
             }
         );
         f.wait_state(PipelineState::Idle);
@@ -1588,6 +1719,335 @@ mod tests {
         f.h.shutdown();
     }
 
+    use crate::Replacement;
+    use crate::config::AppRule;
+
+    fn rule_opts(app: &str, mode: RewriteMode, global: RewriteMode) -> PipelineOptions {
+        let mut o = opts(0);
+        o.rewrite_mode = global;
+        o.apps = AppStylesConfig {
+            enabled: true,
+            rules: vec![AppRule {
+                app: app.into(),
+                mode,
+            }],
+        };
+        o
+    }
+
+    fn probe_of(app: Option<&'static str>, log: &Log) -> AppProbe {
+        let log = Arc::clone(log);
+        Arc::new(move || {
+            lock(&log).push("probe".into());
+            app.map(str::to_string)
+        })
+    }
+
+    #[test]
+    fn probe_runs_once_before_audio_start_and_started_precedes_recording() {
+        let f = fixture();
+        // Share one log between probe and audio to check ordering.
+        let probe = probe_of(Some("com.test.App"), &f.audio);
+        f.h.send(Command::SetAppProbe(Some(probe)));
+        f.load(text_engine("hello"));
+        f.h.start();
+        let mut seen = Vec::new();
+        loop {
+            match f.rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(PipelineEvent::Started { app, mode }) => {
+                    assert_eq!(app.as_deref(), Some("com.test.App"));
+                    assert_eq!(mode, RewriteMode::Clean);
+                    seen.push("started");
+                }
+                Ok(PipelineEvent::State(PipelineState::Recording)) => {
+                    seen.push("recording");
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => panic!("timed out"),
+            }
+        }
+        assert_eq!(seen, ["started", "recording"]);
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.audio_log(), ["probe", "start", "stop"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn rule_mode_beats_global_both_ways_and_controls_prewarm() {
+        // Rule Raw while global Clean: no rewrite, no prewarm.
+        let (e, c) = llm(|_, _| Ok("FROM LLM".into()));
+        let f = fixture_with(
+            true,
+            false,
+            rule_opts("term", RewriteMode::Raw, RewriteMode::Clean),
+        );
+        f.h.send(Command::SetAppProbe(Some(probe_of(Some("term"), &f.audio))));
+        f.h.send(Command::SetLlm(Some(Arc::clone(&e))));
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.h.stop();
+        let ev = f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        match ev {
+            PipelineEvent::Transcript {
+                mode, rewrite, app, ..
+            } => {
+                assert_eq!(mode, RewriteMode::Raw);
+                assert_eq!(rewrite, RewriteResult::Off);
+                assert_eq!(app.as_deref(), Some("term"));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 0);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(f.sink_log(), ["Hello"]);
+        f.h.shutdown();
+
+        // Rule Clean while global Raw: prewarm and rewrite; other apps stay Raw.
+        let (e, c) = llm(|_, _| Ok("FROM LLM".into()));
+        let f = fixture_with(
+            true,
+            false,
+            rule_opts("mail", RewriteMode::Clean, RewriteMode::Raw),
+        );
+        f.h.send(Command::SetAppProbe(Some(probe_of(Some("mail"), &f.audio))));
+        f.h.send(Command::SetLlm(Some(Arc::clone(&e))));
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert!(matches!(r, RewriteResult::Rewritten { .. }));
+        f.wait_state(PipelineState::Idle);
+        f.h.send(Command::SetAppProbe(Some(probe_of(
+            Some("other"),
+            &f.audio,
+        ))));
+        f.h.start();
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert_eq!(r, RewriteResult::Off);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn rewrite_ctx_carries_app() {
+        let seen: Arc<Mutex<Option<Option<String>>>> = Arc::default();
+        let s2 = Arc::clone(&seen);
+        let (e, _) = llm(move |t, ctx| {
+            *lock(&s2) = Some(ctx.app.clone());
+            Ok(t.to_string())
+        });
+        let f = fixture();
+        f.h.send(Command::SetAppProbe(Some(probe_of(
+            Some("com.x"),
+            &f.audio,
+        ))));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(*lock(&seen), Some(Some("com.x".to_string())));
+        f.h.shutdown();
+    }
+
+    fn dict_opts(mode: RewriteMode) -> PipelineOptions {
+        let mut o = opts(0);
+        o.rewrite_mode = mode;
+        o.prepass.dictionary = vec![Replacement {
+            from: "aks whisper".into(),
+            to: "aks_whisper".into(),
+        }];
+        o
+    }
+
+    #[test]
+    fn replacements_reapplied_only_after_rewritten() {
+        // The model undoes the rule; the pipeline restores it.
+        let (e, _) = llm(|_, _| Ok("Try aks whisper now.".into()));
+        let f = fixture_with(true, false, dict_opts(RewriteMode::Clean));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        assert_eq!(f.sink_log(), ["Try aks_whisper now."]);
+        f.h.shutdown();
+
+        // On fallback the pre-passed text (already replaced) is inserted untouched.
+        let (e, _) = llm(|_, _| Err(Fallback::Timeout));
+        let f = fixture_with(true, false, dict_opts(RewriteMode::Clean));
+        f.h.send(Command::SetLlm(Some(e)));
+        f.load(text_engine("use aks whisper"));
+        f.h.start();
+        f.h.stop();
+        let r = rewrite_of(f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })));
+        assert!(matches!(r, RewriteResult::Fallback { .. }));
+        assert_eq!(f.sink_log(), ["Use aks_whisper"]);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn events_carry_raw_app_mode_and_speech_only_when_kept() {
+        let mut o = opts(0);
+        o.keep_audio = true;
+        let f = fixture_with(true, false, o);
+        f.h.send(Command::SetAppProbe(Some(probe_of(Some("a.b"), &f.audio))));
+        f.load(text_engine("um hello"));
+        f.h.start();
+        f.h.stop();
+        match f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })) {
+            PipelineEvent::Transcript {
+                raw,
+                app,
+                mode,
+                speech,
+                text,
+                audio_ms,
+                ..
+            } => {
+                assert_eq!(raw, clean_transcript("um hello").unwrap());
+                assert_eq!(text, "Hello");
+                assert_eq!(app.as_deref(), Some("a.b"));
+                assert_eq!(mode, RewriteMode::Clean);
+                assert_eq!(audio_ms, 1000);
+                let sp = speech.unwrap();
+                assert_eq!(sp.0.len(), 16_000);
+                assert_eq!(format!("{sp:?}"), "SpeechAudio(16000 samples)");
+            }
+            _ => unreachable!(),
+        }
+        f.h.shutdown();
+
+        // Default: no audio attached.
+        let f = fixture();
+        f.load(text_engine("hello"));
+        f.h.start();
+        f.h.stop();
+        match f.wait(|e| matches!(e, PipelineEvent::Transcript { .. })) {
+            PipelineEvent::Transcript { speech, app, .. } => {
+                assert!(speech.is_none());
+                assert!(app.is_none());
+            }
+            _ => unreachable!(),
+        }
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn insert_failed_carries_context() {
+        let mut o = opts(0);
+        o.keep_audio = true;
+        let f = fixture_with(true, false, o);
+        f.h.send(Command::SetAppProbe(Some(probe_of(Some("a.b"), &f.audio))));
+        f.load(text_engine("hello"));
+        f.h.send(Command::ReplaceSink(Box::new(FailSink(Some(
+            crate::InsertFailed(crate::InsertFailure::SecureInput),
+        )))));
+        f.h.start();
+        f.h.stop();
+        match f.wait(|e| matches!(e, PipelineEvent::InsertFailed { .. })) {
+            PipelineEvent::InsertFailed {
+                text,
+                raw,
+                app,
+                mode,
+                audio_ms,
+                speech,
+                ..
+            } => {
+                assert_eq!(text, "Hello");
+                assert_eq!(raw, "hello");
+                assert_eq!(app.as_deref(), Some("a.b"));
+                assert_eq!(mode, RewriteMode::Clean);
+                assert_eq!(audio_ms, 1000);
+                assert!(speech.is_some());
+            }
+            _ => unreachable!(),
+        }
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn probe_panic_means_unknown_app() {
+        let f = fixture_with(
+            true,
+            false,
+            rule_opts("x", RewriteMode::Raw, RewriteMode::Clean),
+        );
+        f.h.send(Command::SetAppProbe(Some(Arc::new(|| {
+            panic!("probe boom")
+        }))));
+        f.load(text_engine("hello"));
+        f.h.start();
+        match f.wait(|e| matches!(e, PipelineEvent::Started { .. })) {
+            PipelineEvent::Started { app, mode } => {
+                assert_eq!(app, None);
+                assert_eq!(mode, RewriteMode::Clean);
+            }
+            _ => unreachable!(),
+        }
+        f.h.stop();
+        f.wait(|e| matches!(e, PipelineEvent::Transcript { .. }));
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn retranscribe_idle_busy_and_no_engine() {
+        let f = fixture();
+        let ask = |f: &Fixture| {
+            let (tx, rx) = mpsc::channel();
+            f.h.send(Command::Retranscribe {
+                pcm: Arc::from(vec![0.1f32; 100]),
+                reply: tx,
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        };
+        assert_eq!(ask(&f), Err("no speech model loaded".to_string()));
+        f.load(text_engine("um hello the the world"));
+        assert_eq!(ask(&f), Ok("Hello the world".to_string()));
+        // No events, no state change, nothing inserted.
+        assert!(f.sink_log().is_empty());
+        assert!(f.audio_log().is_empty());
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        assert_eq!(ask(&f), Err("busy".to_string()));
+        f.h.cancel();
+        f.wait_state(PipelineState::Idle);
+        f.h.shutdown();
+    }
+
+    #[test]
+    fn press_during_retranscribe_is_stale() {
+        let f = fixture();
+        f.load(engine("slow", |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok("hello".into())
+        }));
+        let (tx, rx) = mpsc::channel();
+        f.h.send(Command::Retranscribe {
+            pcm: Arc::from(vec![0.1f32; 100]),
+            reply: tx,
+        });
+        f.h.start();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok("Hello".to_string())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(f.h.state(), PipelineState::Idle);
+        assert!(f.audio_log().is_empty());
+        // A press made afterwards works.
+        f.h.start();
+        f.wait_state(PipelineState::Recording);
+        f.h.cancel();
+        f.wait_state(PipelineState::Idle);
+        f.h.shutdown();
+    }
+
     #[test]
     fn serialization_shape() {
         let j = |e: &PipelineEvent| serde_json::to_string(e).unwrap_or_default();
@@ -1606,6 +2066,10 @@ mod tests {
         );
         let t = |rewrite| PipelineEvent::Transcript {
             text: "x".into(),
+            raw: "r".into(),
+            app: None,
+            mode: RewriteMode::Clean,
+            speech: None,
             audio_ms: 1,
             stt_ms: 2,
             total_ms: 3,
@@ -1613,7 +2077,7 @@ mod tests {
         };
         assert_eq!(
             j(&t(RewriteResult::Rewritten { llm_ms: 9 })),
-            r#"{"kind":"transcript","text":"x","audio_ms":1,"stt_ms":2,"total_ms":3,"rewrite":{"kind":"rewritten","llm_ms":9}}"#
+            r#"{"kind":"transcript","text":"x","raw":"r","app":null,"mode":"clean","audio_ms":1,"stt_ms":2,"total_ms":3,"rewrite":{"kind":"rewritten","llm_ms":9}}"#
         );
         assert_eq!(
             serde_json::to_string(&RewriteResult::Off).unwrap(),
@@ -1631,5 +2095,25 @@ mod tests {
             .unwrap(),
             r#"{"kind":"fallback","llm_ms":5,"reason":{"kind":"timeout"}}"#
         );
+        assert_eq!(
+            j(&PipelineEvent::Started {
+                app: Some("a.b".into()),
+                mode: RewriteMode::Raw
+            }),
+            r#"{"kind":"started","app":"a.b","mode":"raw"}"#
+        );
+        // Kept speech never reaches the serialized event.
+        let ev = PipelineEvent::InsertFailed {
+            reason: InsertFailure::SecureInput,
+            text: "x".into(),
+            raw: "r".into(),
+            app: None,
+            mode: RewriteMode::Clean,
+            audio_ms: 1,
+            speech: Some(SpeechAudio(Arc::from(vec![0.5f32; 4]))),
+        };
+        let s = j(&ev);
+        assert!(s.starts_with(r#"{"kind":"insert_failed""#), "{s}");
+        assert!(!s.contains("speech") && !s.contains("0.5"), "{s}");
     }
 }

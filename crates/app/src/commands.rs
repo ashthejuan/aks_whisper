@@ -230,8 +230,7 @@ pub async fn export_logs(window: WebviewWindow) -> CmdResult<Option<String>> {
     let Some(dest) = picked.and_then(|p| p.into_path().ok()) else {
         return Ok(None);
     };
-    blocking(move || crate::logs::export_to(&dest).map(|()| Some(dest.display().to_string())))
-        .await
+    blocking(move || crate::logs::export_to(&dest).map(|()| Some(dest.display().to_string()))).await
 }
 
 /// Registered models per role, with the active selection.

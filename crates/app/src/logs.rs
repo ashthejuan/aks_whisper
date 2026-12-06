@@ -174,9 +174,15 @@ mod tests {
         write(d.path(), "config.toml", "SECRET\n");
         let s = build_export(d.path(), "HEADER", 1 << 20);
         assert!(s.starts_with("HEADER\n"));
-        let a = s.find("===== aks_whisper.2026-01-01.log =====\none").unwrap();
-        let b = s.find("===== aks_whisper.2026-01-02.log =====\ntwo").unwrap();
-        let c = s.find("===== aks_whisper.2026-01-03.log =====\nthree").unwrap();
+        let a = s
+            .find("===== aks_whisper.2026-01-01.log =====\none")
+            .unwrap();
+        let b = s
+            .find("===== aks_whisper.2026-01-02.log =====\ntwo")
+            .unwrap();
+        let c = s
+            .find("===== aks_whisper.2026-01-03.log =====\nthree")
+            .unwrap();
         assert!(a < b && b < c);
         assert!(!s.contains("SECRET"));
     }

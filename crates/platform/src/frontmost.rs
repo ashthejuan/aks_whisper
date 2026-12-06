@@ -9,6 +9,12 @@ pub fn frontmost_app() -> Option<String> {
     imp::frontmost_app()
 }
 
+/// Whether this process owns the frontmost window (e.g. the tray menu or our own window has
+/// focus), so a paste would not reach another app.
+pub fn frontmost_is_self() -> bool {
+    imp::frontmost_is_self()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::rc::autoreleasepool;
@@ -20,13 +26,23 @@ mod imp {
             app.bundleIdentifier().map(|id| id.to_string())
         })
     }
+
+    pub(super) fn frontmost_is_self() -> bool {
+        autoreleasepool(|_| {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .is_some_and(|app| {
+                    u32::try_from(app.processIdentifier()).is_ok_and(|p| p == std::process::id())
+                })
+        })
+    }
 }
 
 #[cfg(windows)]
 mod imp {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -39,6 +55,11 @@ mod imp {
         let pid = foreground_pid()?;
         let path = process_image_path(pid)?;
         file_name(&path)
+    }
+
+    pub(super) fn frontmost_is_self() -> bool {
+        // SAFETY: plain Win32 call with no arguments.
+        foreground_pid().is_some_and(|pid| pid == unsafe { GetCurrentProcessId() })
     }
 
     fn foreground_pid() -> Option<u32> {
@@ -99,6 +120,10 @@ mod imp {
 mod imp {
     pub(super) fn frontmost_app() -> Option<String> {
         None
+    }
+
+    pub(super) fn frontmost_is_self() -> bool {
+        false
     }
 }
 

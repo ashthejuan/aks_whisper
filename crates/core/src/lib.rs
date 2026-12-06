@@ -24,8 +24,8 @@ pub use models::{
     ModelBackend, ModelDescriptor, ModelEntry, ModelRole, ModelsConfig, new_model_id,
 };
 pub use pipeline::{
-    Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions, PipelineState,
-    RewriteResult,
+    AppProbe, Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions,
+    PipelineState, RewriteResult, SpeechAudio,
 };
 pub use vocabulary::{VOCAB_PROMPT_MAX_CHARS, VocabPrompt, build_prompt};
 
