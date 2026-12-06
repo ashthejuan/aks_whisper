@@ -367,6 +367,19 @@ pub fn data_dir() -> Option<PathBuf> {
     ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_dir().to_path_buf())
 }
 
+/// Directory for the app's log files: `$AKS_LOG_DIR` if set and non-empty, else
+/// `~/Library/Logs/aks_whisper` on macOS, else `<data_local_dir>/logs`.
+pub fn log_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("AKS_LOG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(b) = directories::BaseDirs::new() {
+        return Some(b.home_dir().join("Library/Logs/aks_whisper"));
+    }
+    ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_local_dir().join("logs"))
+}
+
 /// Directory where the app stores downloaded models (`<data_dir>/models`).
 pub fn models_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("models"))
@@ -571,6 +584,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_dir_honours_env() {
+        // Only test that touches AKS_LOG_DIR.
+        let key = "AKS_LOG_DIR";
+        let prev = std::env::var_os(key);
+        unsafe { std::env::set_var(key, "/private/tmp/aks-log-test") };
+        assert_eq!(log_dir(), Some(PathBuf::from("/private/tmp/aks-log-test")));
+        unsafe { std::env::remove_var(key) };
+        assert!(log_dir().is_some_and(|d| d.to_string_lossy().contains("aks_whisper")));
+        if let Some(v) = prev {
+            unsafe { std::env::set_var(key, v) };
+        }
+    }
 
     #[test]
     fn rewrite_defaults_and_old_config() {

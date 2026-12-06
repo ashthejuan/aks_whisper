@@ -9,6 +9,7 @@ mod commands;
 mod downloads;
 mod hotkeys;
 mod llm;
+mod logs;
 mod mic;
 mod model;
 mod models;
@@ -21,15 +22,6 @@ mod tray;
 mod window;
 
 use tauri::RunEvent;
-
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
 
 fn run() -> tauri::Result<()> {
     let app = tauri::Builder::default()
@@ -68,6 +60,7 @@ fn run() -> tauri::Result<()> {
             commands::finish_onboarding,
             commands::open_settings,
             commands::open_onboarding,
+            commands::export_logs,
         ])
         .setup(app::setup)
         .build(tauri::generate_context!())?;
@@ -87,6 +80,6 @@ fn run() -> tauri::Result<()> {
 }
 
 fn main() {
-    init_logging();
+    logs::init();
     run().expect("error while running aks_whisper");
 }

@@ -207,6 +207,33 @@ pub async fn pick_model_path(window: WebviewWindow, directory: bool) -> CmdResul
         .map(|p| p.display().to_string()))
 }
 
+/// Save the recent log files (not config or history) to a user-chosen text file. Returns the
+/// saved path, `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn export_logs(window: WebviewWindow) -> CmdResult<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Export logs")
+        .set_file_name("aks_whisper-logs.txt")
+        .add_filter("Text", &["txt"])
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    // No timeout: the user may leave the save dialog open; a dropped callback closes the channel.
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(dest) = picked.and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    blocking(move || crate::logs::export_to(&dest).map(|()| Some(dest.display().to_string())))
+        .await
+}
+
 /// Registered models per role, with the active selection.
 #[tauri::command]
 pub async fn list_models(app: AppHandle) -> CmdResult<ModelsView> {

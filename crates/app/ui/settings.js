@@ -551,6 +551,16 @@
     $("open-permissions").addEventListener("click", () =>
       invoke("open_onboarding").catch(() => {}),
     );
+    $("export-logs").addEventListener("click", async () => {
+      const msg = $("export-logs-msg");
+      setMsg(msg, "", "");
+      try {
+        const path = await invoke("export_logs");
+        if (path) setMsg(msg, `Saved to ${path}`, "ok");
+      } catch (err) {
+        setMsg(msg, String(err), "error");
+      }
+    });
     listen("status", renderStatus);
     window.aks.safeListen("config-changed", onConfigChanged);
     document.querySelectorAll('input[name="rewrite-mode"]').forEach((r) =>
