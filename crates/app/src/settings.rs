@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use aks_audio::{MicConfig, VadConfig};
+use aks_audio::{MicConfig, MicProbe, VadConfig};
 use aks_core::config::REWRITE_BUDGET_MS_RANGE;
 use aks_core::{Config, ModelBackend, ModelEntry, ModelRole, PipelineOptions};
 use aks_platform::{InsertMethod as SinkMethod, InsertOptions};
@@ -36,6 +36,10 @@ pub struct Changes {
     pub llm: bool,
     /// The rewrite mode changed (update the tray checks).
     pub mode: bool,
+    /// History retention, enabled or keep-audio changed (re-prune).
+    pub history: bool,
+    /// The recording overlay was turned on/off or moved.
+    pub overlay: bool,
 }
 
 /// Id shown for the in-memory dev-default model (never persisted).
@@ -107,12 +111,22 @@ pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
             || old.rewrite.mode != new.rewrite.mode
             || old.rewrite.budget_ms != new.rewrite.budget_ms
             || old.rewrite.remove_fillers != new.rewrite.remove_fillers
-            || old.rewrite.dictionary != new.rewrite.dictionary,
+            || old.rewrite.dictionary != new.rewrite.dictionary
+            || old.vocabulary != new.vocabulary
+            || old.apps != new.apps
+            || keeps_audio(old) != keeps_audio(new),
         hotkey: old.hotkey != new.hotkey,
         vad: old.ui.sound_cues != new.ui.sound_cues,
         llm: llm_changed(old, new),
         mode: old.rewrite.mode != new.rewrite.mode,
+        history: old.history != new.history,
+        overlay: old.ui.overlay != new.ui.overlay,
     }
+}
+
+/// Whether the pipeline attaches recorded speech to its events (history on and keeping audio).
+fn keeps_audio(cfg: &Config) -> bool {
+    cfg.history.enabled && cfg.history.keep_audio
 }
 
 /// Whether the rewrite engine must be rebuilt: the active LLM entry (see [`entry_changed`]),
@@ -167,13 +181,14 @@ pub fn validate_language(s: &str) -> Result<(), String> {
 }
 
 /// The config with only the fields the settings window edits taken from `incoming`; the
-/// rest (onboarding flag, initial prompt, pre-roll, type-apps list, the model registry and
+/// rest (onboarding flag, pre-roll, type-apps list, the model registry and
 /// the legacy `stt.model_path`) stay as they are in `current`, so a window holding a stale
 /// copy cannot reset them. Models change only through the model commands.
 pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
     let mut out = current.clone();
     out.stt.use_gpu = incoming.stt.use_gpu;
     out.stt.language = normalize_language(&incoming.stt.language);
+    out.stt.initial_prompt = incoming.stt.initial_prompt.clone();
     out.hotkey = incoming.hotkey.clone();
     out.audio.device = incoming.audio.device.clone();
     out.audio.keep_mic_open = incoming.audio.keep_mic_open;
@@ -182,6 +197,11 @@ pub fn merge_owned(current: &Config, incoming: &Config) -> Config {
     out.insertion.restore_delay_ms = incoming.insertion.restore_delay_ms;
     out.insertion.trailing_space = incoming.insertion.trailing_space;
     out.ui.sound_cues = incoming.ui.sound_cues;
+    out.ui.sound_volume = incoming.ui.sound_volume;
+    out.ui.overlay = incoming.ui.overlay.clone();
+    out.vocabulary = incoming.vocabulary.clone();
+    out.apps = incoming.apps.clone();
+    out.history = incoming.history.clone();
     out.rewrite = incoming.rewrite.clone();
     out
 }
@@ -204,6 +224,7 @@ pub fn validate(cfg: &Config) -> Result<(), String> {
         return Err(format!("Pre-roll must be at most {MAX_PREROLL_MS} ms"));
     }
     cfg.rewrite.validate()?;
+    cfg.validate_polish()?;
     Ok(())
 }
 
@@ -220,6 +241,8 @@ pub fn pipeline_options(cfg: &Config) -> PipelineOptions {
             *REWRITE_BUDGET_MS_RANGE.start(),
             *REWRITE_BUDGET_MS_RANGE.end(),
         )),
+        apps: cfg.apps.clone(),
+        keep_audio: keeps_audio(cfg),
         ..PipelineOptions::default()
     }
 }
@@ -256,7 +279,7 @@ pub fn vad_config(cfg: &Config) -> VadConfig {
 }
 
 /// Microphone options from the config.
-pub fn mic_config(cfg: &Config) -> MicConfig {
+pub fn mic_config(cfg: &Config, probe: &MicProbe) -> MicConfig {
     MicConfig {
         device: cfg
             .audio
@@ -266,6 +289,7 @@ pub fn mic_config(cfg: &Config) -> MicConfig {
             .cloned(),
         preroll_ms: cfg.audio.preroll_ms,
         keep_open: cfg.audio.keep_mic_open,
+        probe: Some(probe.clone()),
     }
 }
 
@@ -396,7 +420,6 @@ mod tests {
     fn merge_keeps_fields_the_window_does_not_own() {
         let mut current = Config::default();
         current.ui.onboarding_done = true;
-        current.stt.initial_prompt = "Kubernetes".into();
         current.insertion.type_apps = vec!["com.x".into()];
         current.audio.preroll_ms = 500;
         let mut stale = Config::default();
@@ -405,7 +428,6 @@ mod tests {
         stale.ui.sound_cues = true;
         let m = merge_owned(&current, &stale);
         assert!(m.ui.onboarding_done);
-        assert_eq!(m.stt.initial_prompt, "Kubernetes");
         assert_eq!(m.insertion.type_apps, ["com.x"]);
         assert_eq!(m.audio.preroll_ms, 500);
         assert_eq!(m.hotkey.trigger, "RightCtrl");
@@ -665,8 +687,113 @@ mod tests {
         let i = insert_options(&c);
         assert_eq!(i.method, SinkMethod::Type);
         assert_eq!(i.restore_delay, Duration::from_millis(220));
-        let m = mic_config(&c);
+        let m = mic_config(&c, &MicProbe::new());
         assert!(m.device.is_none(), "blank device name means system default");
         assert_eq!(m.preroll_ms, 300);
+    }
+
+    #[test]
+    fn polish_fields_map_to_subsystems() {
+        use aks_core::{AppRule, OverlayPosition};
+        let base = Config::default();
+        let check = |f: &dyn Fn(&mut Config), want: Changes| {
+            let mut c = base.clone();
+            f(&mut c);
+            assert_eq!(diff(&base, &c, None), want);
+        };
+        let opts = Changes {
+            options: true,
+            ..Changes::default()
+        };
+        check(&|c| c.vocabulary.words = vec!["Qwen".into()], opts);
+        check(
+            &|c| {
+                c.apps.rules.push(AppRule {
+                    app: "x".into(),
+                    mode: RewriteMode::Clean,
+                })
+            },
+            opts,
+        );
+        check(&|c| c.apps.enabled = false, opts);
+        check(&|c| c.stt.initial_prompt = "hi".into(), opts);
+        check(
+            &|c| c.history.keep_audio = true,
+            Changes {
+                options: true,
+                history: true,
+                ..Changes::default()
+            },
+        );
+        let hist = Changes {
+            history: true,
+            ..Changes::default()
+        };
+        check(&|c| c.history.enabled = false, hist);
+        // Turning history off while keeping audio stops the pipeline attaching speech.
+        let mut keeping = base.clone();
+        keeping.history.keep_audio = true;
+        let mut off = keeping.clone();
+        off.history.enabled = false;
+        assert_eq!(
+            diff(&keeping, &off, None),
+            Changes {
+                options: true,
+                history: true,
+                ..Changes::default()
+            }
+        );
+        check(&|c| c.history.max_entries = 5, hist);
+        check(&|c| c.history.max_days = 0, hist);
+        check(&|c| c.ui.sound_volume = 80, Changes::default());
+        let overlay = Changes {
+            overlay: true,
+            ..Changes::default()
+        };
+        check(
+            &|c| c.ui.overlay.position = OverlayPosition::TopCenter,
+            overlay,
+        );
+        check(&|c| c.ui.overlay.enabled = false, overlay);
+    }
+
+    #[test]
+    fn merge_takes_polish_fields() {
+        use aks_core::{AppRule, OverlayPosition};
+        let mut current = Config::default();
+        current.ui.onboarding_done = true;
+        let mut inc = Config::default();
+        inc.stt.initial_prompt = "Dev notes.".into();
+        inc.vocabulary.words = vec!["Qwen".into()];
+        inc.apps.enabled = false;
+        inc.apps.rules = vec![AppRule {
+            app: "a".into(),
+            mode: RewriteMode::Structured,
+        }];
+        inc.history.max_entries = 9;
+        inc.history.keep_audio = true;
+        inc.ui.sound_volume = 12;
+        inc.ui.overlay.enabled = false;
+        inc.ui.overlay.position = OverlayPosition::NearCursor;
+        let m = merge_owned(&current, &inc);
+        assert!(m.ui.onboarding_done);
+        assert_eq!(m.stt.initial_prompt, "Dev notes.");
+        assert_eq!(m.vocabulary, inc.vocabulary);
+        assert_eq!(m.apps, inc.apps);
+        assert_eq!(m.history, inc.history);
+        assert_eq!(m.ui.sound_volume, 12);
+        assert_eq!(m.ui.overlay, inc.ui.overlay);
+    }
+
+    #[test]
+    fn validation_checks_polish() {
+        let mut c = Config::default();
+        c.history.max_entries = 0;
+        assert!(validate(&c).is_err());
+        c.history.max_entries = 10;
+        c.ui.sound_volume = 101;
+        assert!(validate(&c).is_err());
+        c.ui.sound_volume = 100;
+        assert!(validate(&c).is_ok());
     }
 }

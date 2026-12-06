@@ -73,6 +73,38 @@ impl std::fmt::Display for Fallback {
 
 impl std::error::Error for Fallback {}
 
+/// Expected output tokens covered by the configured base budget before length scaling kicks in.
+const BASE_BUDGET_TOKENS: f64 = 80.0;
+/// Extra time granted per expected token above [`BASE_BUDGET_TOKENS`] at a 2 s base budget
+/// (20 ms/token = 50 tok/s allowance).
+const EXTRA_MS_PER_TOKEN: f64 = 20.0;
+/// Ceiling for length-scaled budgets (a higher user-configured `base` is never shrunk).
+const MAX_SCALED_BUDGET: Duration = Duration::from_secs(10);
+
+/// Effective rewrite budget for `text`: starts at `base` (for short dictations) and scales up
+/// with expected output length for longer transcripts, capped at `base.max(10 s)`.
+///
+/// Budgets below 2 s scale proportionally so tight user/test timeouts stay tight.
+pub fn scaled_rewrite_budget(base: Duration, text: &str, mode: RewriteMode) -> Duration {
+    let mut est_tokens = text.chars().count() as f64 / 3.5 * 1.1 + 8.0;
+    if mode == RewriteMode::Structured {
+        est_tokens *= 1.3;
+    }
+    let extra_tokens = (est_tokens - BASE_BUDGET_TOKENS).max(0.0);
+    if extra_tokens <= 0.0 {
+        return base;
+    }
+    let scale = (base.as_secs_f64() / 2.0).min(1.0);
+    let extra_secs = extra_tokens * (EXTRA_MS_PER_TOKEN / 1000.0) * scale;
+    let extra = if extra_secs.is_finite() && extra_secs > 0.0 {
+        Duration::from_secs_f64(extra_secs.min(MAX_SCALED_BUDGET.as_secs_f64()))
+    } else {
+        Duration::ZERO
+    };
+    let cap = base.max(MAX_SCALED_BUDGET);
+    base.saturating_add(extra).min(cap)
+}
+
 /// A text-rewriting model. Implementations must never block insertion: any failure is a
 /// [`Fallback`], after which the caller pastes the raw text.
 pub trait LlmEngine: Send + Sync {
@@ -153,5 +185,36 @@ mod tests {
         let e: Box<dyn LlmEngine> = Box::new(Echo);
         e.prewarm();
         assert_eq!(e.rewrite("hi", &RewriteCtx::default()).unwrap(), "hi");
+    }
+
+    #[test]
+    fn scaled_budget_keeps_short_text_at_base_and_scales_long_text() {
+        let base = Duration::from_secs(2);
+        // Short text stays at base.
+        assert_eq!(
+            scaled_rewrite_budget(base, "hello world", RewriteMode::Clean),
+            base
+        );
+        // 522-char Structured dictation (~223 est tokens) gets ~4.8 s instead of 2 s.
+        let med = "a".repeat(522);
+        let med_budget = scaled_rewrite_budget(base, &med, RewriteMode::Structured);
+        assert!(
+            med_budget > Duration::from_millis(4500) && med_budget < Duration::from_millis(5500),
+            "{med_budget:?}"
+        );
+        // Huge text is capped at MAX_SCALED_BUDGET (10 s).
+        let huge = "a".repeat(10_000);
+        assert_eq!(
+            scaled_rewrite_budget(base, &huge, RewriteMode::Structured),
+            MAX_SCALED_BUDGET
+        );
+        // A higher user budget is never shrunk.
+        let big = Duration::from_secs(20);
+        assert_eq!(scaled_rewrite_budget(big, &huge, RewriteMode::Clean), big);
+        // Duration::MAX never panics or overflows.
+        assert_eq!(
+            scaled_rewrite_budget(Duration::MAX, &huge, RewriteMode::Clean),
+            Duration::MAX
+        );
     }
 }

@@ -29,18 +29,25 @@ aks-llm = { path = "../llm" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-appender = "0.2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# `macos-private-api` (transparent overlay, tauri-nspanel) must agree with
+# `app.macOSPrivateApi` in tauri.conf.json; it is a no-op off macOS.
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
+# Start at login (macOS LaunchAgent, Windows Run key). The 3.x line targets tauri 3 (alpha).
+tauri-plugin-autostart = "2.7.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSSound"] }
+# Non-activating NSPanel for the recording overlay.
+tauri-nspanel = "2.1.1"
 
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 # No native store wired up on other OSes: keyring falls back to its in-memory mock.
@@ -49,6 +56,7 @@ keyring = "3"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
 ] }

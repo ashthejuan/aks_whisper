@@ -7,6 +7,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::SttOpts;
+use crate::apps::DEFAULT_APP_RULES;
 use crate::cleanup::{PrepassOptions, Replacement};
 use crate::llm::RewriteMode;
 use crate::models::{ModelBackend, ModelEntry, ModelRole, ModelsConfig};
@@ -25,6 +26,12 @@ pub struct Config {
     pub rewrite: RewriteConfig,
     /// Registered models and the active selection.
     pub models: ModelsConfig,
+    /// Custom words that bias the speech recognizer.
+    pub vocabulary: VocabularyConfig,
+    /// Per-app rewrite modes.
+    pub apps: AppStylesConfig,
+    /// Local dictation history.
+    pub history: HistoryConfig,
 }
 
 /// Speech-to-text settings.
@@ -135,12 +142,125 @@ impl Default for InsertionConfig {
 }
 
 /// UI preferences.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub sound_cues: bool,
     pub onboarding_done: bool,
+    /// Sound cue volume, 0-100.
+    pub sound_volume: u8,
+    /// The recording pill.
+    pub overlay: OverlayConfig,
 }
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            sound_cues: false,
+            onboarding_done: false,
+            sound_volume: 35,
+            overlay: OverlayConfig::default(),
+        }
+    }
+}
+
+/// Where the recording pill appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPosition {
+    TopCenter,
+    #[default]
+    BottomCenter,
+    NearCursor,
+}
+
+/// Recording pill settings (`[ui.overlay]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub enabled: bool,
+    pub position: OverlayPosition,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: OverlayPosition::default(),
+        }
+    }
+}
+
+/// Custom vocabulary (`[vocabulary]`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VocabularyConfig {
+    /// Names and jargon fed to the recognizer as a prompt.
+    pub words: Vec<String>,
+}
+
+/// Per-app rewrite modes (`[apps]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppStylesConfig {
+    pub enabled: bool,
+    /// Ordered; the first matching rule wins.
+    pub rules: Vec<AppRule>,
+}
+
+impl Default for AppStylesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: DEFAULT_APP_RULES
+                .iter()
+                .map(|app| AppRule {
+                    app: (*app).to_string(),
+                    mode: RewriteMode::Raw,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One per-app rule: a bundle id / exe name (a trailing `*` is a prefix match) and its mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    pub app: String,
+    pub mode: RewriteMode,
+}
+
+/// Local history (`[history]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    /// Entries kept (oldest are pruned).
+    pub max_entries: u32,
+    /// Entries older than this many days are pruned; 0 = no age limit.
+    pub max_days: u32,
+    /// Keep each dictation's audio for re-transcription.
+    pub keep_audio: bool,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 100,
+            max_days: 30,
+            keep_audio: false,
+        }
+    }
+}
+
+/// Limits checked by [`Config::validate_polish`].
+pub const VOCAB_MAX_WORDS: usize = 200;
+pub const VOCAB_WORD_MAX_CHARS: usize = 64;
+pub const APP_RULES_MAX: usize = 200;
+pub const APP_ID_MAX_CHARS: usize = 256;
+pub const HISTORY_MAX_ENTRIES: std::ops::RangeInclusive<u32> = 1..=1000;
+pub const HISTORY_MAX_DAYS: u32 = 3650;
 
 /// Pipeline tuning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +365,19 @@ pub fn is_english(language: &str) -> bool {
 /// The app's data directory (OS app-data dir for `dev.aks.aks_whisper`).
 pub fn data_dir() -> Option<PathBuf> {
     ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_dir().to_path_buf())
+}
+
+/// Directory for the app's log files: `$AKS_LOG_DIR` if set and non-empty, else
+/// `~/Library/Logs/aks_whisper` on macOS, else `<data_local_dir>/logs`.
+pub fn log_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("AKS_LOG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(b) = directories::BaseDirs::new() {
+        return Some(b.home_dir().join("Library/Logs/aks_whisper"));
+    }
+    ProjectDirs::from("dev", "aks", "aks_whisper").map(|d| d.data_local_dir().join("logs"))
 }
 
 /// Directory where the app stores downloaded models (`<data_dir>/models`).
@@ -372,40 +505,65 @@ impl Config {
         }
     }
 
-    /// Durably and atomically write to `path`: unique temp file in the same directory,
-    /// `sync_all`, then rename over the target.
+    /// Durably and atomically write to `path` (see [`crate::fsutil::write_atomic`]).
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-
         let text = toml::to_string_pretty(self).context("cannot serialize config")?;
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let name = path.file_name().map_or_else(
-            || "config".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let tmp = dir.join(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        };
-        let result = write()
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .with_context(|| format!("cannot write {}", path.display()));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        crate::fsutil::write_atomic(path, text.as_bytes())
+    }
+
+    /// Check the vocabulary, per-app, history and sound settings; the message is meant for
+    /// the user.
+    pub fn validate_polish(&self) -> Result<(), String> {
+        let words = &self.vocabulary.words;
+        if words.len() > VOCAB_MAX_WORDS {
+            return Err(format!(
+                "Vocabulary can have at most {VOCAB_MAX_WORDS} words."
+            ));
         }
-        result
+        for w in words {
+            let n = w.chars().count();
+            if n == 0 || n > VOCAB_WORD_MAX_CHARS {
+                return Err(format!(
+                    "Each vocabulary word must be 1 to {VOCAB_WORD_MAX_CHARS} characters."
+                ));
+            }
+            if w.chars().any(char::is_control) {
+                return Err("Vocabulary words cannot contain control characters.".into());
+            }
+        }
+        let rules = &self.apps.rules;
+        if rules.len() > APP_RULES_MAX {
+            return Err(format!(
+                "There can be at most {APP_RULES_MAX} per-app rules."
+            ));
+        }
+        for r in rules {
+            let n = r.app.chars().count();
+            if n == 0 || n > APP_ID_MAX_CHARS {
+                return Err(format!(
+                    "An app id must be 1 to {APP_ID_MAX_CHARS} characters."
+                ));
+            }
+            if r.app.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!("App id {:?} cannot contain spaces.", r.app));
+            }
+        }
+        if !HISTORY_MAX_ENTRIES.contains(&self.history.max_entries) {
+            return Err(format!(
+                "History size must be between {} and {} entries.",
+                HISTORY_MAX_ENTRIES.start(),
+                HISTORY_MAX_ENTRIES.end()
+            ));
+        }
+        if self.history.max_days > HISTORY_MAX_DAYS {
+            return Err(format!(
+                "History age limit must be at most {HISTORY_MAX_DAYS} days (0 = no limit)."
+            ));
+        }
+        if self.ui.sound_volume > 100 {
+            return Err("Sound volume must be between 0 and 100.".into());
+        }
+        Ok(())
     }
 
     /// STT options derived from this config (`"auto"` language and empty prompt become `None`).
@@ -413,10 +571,11 @@ impl Config {
         let lang = self.stt.language.trim();
         let language =
             (!lang.is_empty() && !lang.eq_ignore_ascii_case("auto")).then(|| lang.to_string());
-        let prompt = self.stt.initial_prompt.trim();
+        let prompt =
+            crate::vocabulary::build_prompt(&self.stt.initial_prompt, &self.vocabulary.words);
         SttOpts {
             language,
-            initial_prompt: (!prompt.is_empty()).then(|| prompt.to_string()),
+            initial_prompt: prompt.prompt,
             ..SttOpts::default()
         }
     }
@@ -425,6 +584,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_dir_honours_env() {
+        // Only test that touches AKS_LOG_DIR.
+        let key = "AKS_LOG_DIR";
+        let prev = std::env::var_os(key);
+        unsafe { std::env::set_var(key, "/private/tmp/aks-log-test") };
+        assert_eq!(log_dir(), Some(PathBuf::from("/private/tmp/aks-log-test")));
+        unsafe { std::env::remove_var(key) };
+        assert!(log_dir().is_some_and(|d| d.to_string_lossy().contains("aks_whisper")));
+        if let Some(v) = prev {
+            unsafe { std::env::set_var(key, v) };
+        }
+    }
 
     #[test]
     fn rewrite_defaults_and_old_config() {
@@ -682,5 +855,124 @@ mod tests {
         );
         let (_, _, migrated) = Config::load_or_default_migrated(&dir.path().join("none.toml"));
         assert!(!migrated);
+    }
+
+    #[test]
+    fn old_config_gets_polish_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.toml");
+        std::fs::write(&p, "[ui]\nsound_cues = true\n[stt]\nlanguage = \"en\"\n").unwrap();
+        let c = Config::load(&p).unwrap();
+        assert!(c.ui.sound_cues);
+        assert_eq!(c.ui.sound_volume, 35);
+        assert_eq!(c.ui.overlay, OverlayConfig::default());
+        assert!(c.ui.overlay.enabled);
+        assert_eq!(c.ui.overlay.position, OverlayPosition::BottomCenter);
+        assert!(c.vocabulary.words.is_empty());
+        assert!(c.apps.enabled);
+        assert_eq!(c.apps.rules.len(), DEFAULT_APP_RULES.len());
+        assert!(c.apps.rules.iter().all(|r| r.mode == RewriteMode::Raw));
+        assert_eq!(
+            c.history,
+            HistoryConfig {
+                enabled: true,
+                max_entries: 100,
+                max_days: 30,
+                keep_audio: false
+            }
+        );
+        assert!(c.validate_polish().is_ok());
+    }
+
+    #[test]
+    fn polish_sections_round_trip() {
+        let mut c = Config::default();
+        c.vocabulary.words = vec!["Kubernetes".into(), "Qwen".into()];
+        c.apps = AppStylesConfig {
+            enabled: false,
+            rules: vec![
+                AppRule {
+                    app: "com.apple.Terminal".into(),
+                    mode: RewriteMode::Raw,
+                },
+                AppRule {
+                    app: "com.tinyspeck.*".into(),
+                    mode: RewriteMode::Structured,
+                },
+            ],
+        };
+        c.history = HistoryConfig {
+            enabled: false,
+            max_entries: 7,
+            max_days: 0,
+            keep_audio: true,
+        };
+        c.ui.sound_volume = 80;
+        c.ui.overlay = OverlayConfig {
+            enabled: false,
+            position: OverlayPosition::NearCursor,
+        };
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[[apps.rules]]"), "{text}");
+        assert!(text.contains("position = \"near_cursor\""), "{text}");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap(), c);
+        // An explicit empty rule list stays empty (not replaced by the defaults).
+        let e: Config = toml::from_str("[apps]\nenabled = true\nrules = []\n").unwrap();
+        assert!(e.apps.rules.is_empty());
+    }
+
+    #[test]
+    fn validate_polish_bounds() {
+        let ok = Config::default();
+        let bad = |f: &dyn Fn(&mut Config)| {
+            let mut c = ok.clone();
+            f(&mut c);
+            c.validate_polish().is_err()
+        };
+        assert!(!bad(&|c| c.vocabulary.words = vec!["x".repeat(64); 200]));
+        assert!(bad(&|c| c.vocabulary.words = vec!["x".into(); 201]));
+        assert!(bad(&|c| c.vocabulary.words = vec!["x".repeat(65)]));
+        assert!(bad(&|c| c.vocabulary.words = vec![String::new()]));
+        assert!(bad(&|c| c.vocabulary.words = vec!["a\nb".into()]));
+        let rule = |a: &str| AppRule {
+            app: a.into(),
+            mode: RewriteMode::Raw,
+        };
+        assert!(bad(&|c| c.apps.rules = vec![rule("")]));
+        assert!(bad(&|c| c.apps.rules = vec![rule("a b")]));
+        assert!(bad(&|c| c.apps.rules = vec![rule("a\t")]));
+        assert!(bad(&|c| c.apps.rules = vec![rule(&"a".repeat(257))]));
+        assert!(!bad(&|c| c.apps.rules = vec![rule(&"a".repeat(256))]));
+        assert!(bad(&|c| c.apps.rules = vec![rule("a"); 201]));
+        assert!(!bad(&|c| c.apps.rules = vec![rule("a"); 200]));
+        assert!(bad(&|c| c.history.max_entries = 0));
+        assert!(!bad(&|c| c.history.max_entries = 1));
+        assert!(!bad(&|c| c.history.max_entries = 1000));
+        assert!(bad(&|c| c.history.max_entries = 1001));
+        assert!(!bad(&|c| c.history.max_days = 0));
+        assert!(!bad(&|c| c.history.max_days = 3650));
+        assert!(bad(&|c| c.history.max_days = 3651));
+        assert!(!bad(&|c| c.ui.sound_volume = 100));
+        assert!(bad(&|c| c.ui.sound_volume = 101));
+    }
+
+    #[test]
+    fn stt_opts_uses_vocabulary() {
+        let mut c = Config::default();
+        c.stt.initial_prompt = "Dev notes.".into();
+        c.vocabulary.words = vec!["Kubernetes".into(), "kubernetes".into(), "Qwen".into()];
+        assert_eq!(
+            c.stt_opts().initial_prompt.as_deref(),
+            Some("Dev notes. Kubernetes, Qwen.")
+        );
+        c.stt.initial_prompt.clear();
+        assert_eq!(
+            c.stt_opts().initial_prompt.as_deref(),
+            Some("Kubernetes, Qwen.")
+        );
     }
 }

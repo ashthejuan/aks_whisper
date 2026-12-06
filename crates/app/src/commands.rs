@@ -9,14 +9,20 @@
 
 use std::time::Duration;
 
-use aks_core::{Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode};
+use aks_core::history::HistoryEntry;
+use aks_core::{
+    AppRule, AppStylesConfig, Command, Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode,
+    VocabPrompt,
+};
 use aks_platform::permissions::{self, Permission, PermissionState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
 use crate::downloads::{self, DefaultView};
+use crate::history::HistoryMsg;
 use crate::llm::{self, RewriteStatusView};
 use crate::models::{self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult};
 use crate::status::StatusView;
@@ -207,6 +213,32 @@ pub async fn pick_model_path(window: WebviewWindow, directory: bool) -> CmdResul
         .map(|p| p.display().to_string()))
 }
 
+/// Save the recent log files (not config or history) to a user-chosen text file. Returns the
+/// saved path, `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn export_logs(window: WebviewWindow) -> CmdResult<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Export logs")
+        .set_file_name("aks_whisper-logs.txt")
+        .add_filter("Text", &["txt"])
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    // No timeout: the user may leave the save dialog open; a dropped callback closes the channel.
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(dest) = picked.and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    blocking(move || crate::logs::export_to(&dest).map(|()| Some(dest.display().to_string()))).await
+}
+
 /// Registered models per role, with the active selection.
 #[tauri::command]
 pub async fn list_models(app: AppHandle) -> CmdResult<ModelsView> {
@@ -357,6 +389,141 @@ pub async fn open_settings(app: AppHandle) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub async fn open_history(app: AppHandle) -> CmdResult<()> {
+    window::open_history(&app).map_err(|e| e.to_string())
+}
+
+/// History window payload.
+#[derive(Debug, Serialize)]
+pub struct HistoryView {
+    pub entries: Vec<HistoryEntry>,
+    pub enabled: bool,
+    pub keep_audio: bool,
+    /// Display name of the loaded speech model (what Re-transcribe would use).
+    pub current_model: Option<String>,
+}
+
+/// Longest wait for a re-transcription.
+const RETRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[tauri::command]
+pub async fn history_list(state: State<'_, AppState>) -> CmdResult<HistoryView> {
+    let (enabled, keep_audio) = {
+        let cfg = lock(&state.config);
+        (cfg.history.enabled, cfg.history.keep_audio)
+    };
+    let entries = state
+        .history
+        .with(|s| s.entries().to_vec())
+        .unwrap_or_default();
+    let current_model = lock(&state.model_gen)
+        .running
+        .as_ref()
+        .map(|r| r.name.clone());
+    Ok(HistoryView {
+        entries,
+        enabled,
+        keep_audio,
+        current_model,
+    })
+}
+
+/// Copy an entry's text to the clipboard (the text never goes through the page).
+#[tauri::command]
+pub async fn history_copy(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let text = state
+        .history
+        .with(|s| s.get(&id).map(|e| e.text.clone()))
+        .flatten()
+        .ok_or("That entry no longer exists")?;
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn history_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.history.send(HistoryMsg::Delete(id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn history_clear(state: State<'_, AppState>) -> CmdResult<()> {
+    state.history.send(HistoryMsg::Clear);
+    Ok(())
+}
+
+/// Transcribe an entry's kept audio again with the loaded model. Never pastes.
+#[tauri::command]
+pub async fn history_retranscribe(app: AppHandle, id: String) -> CmdResult<String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let path = state
+            .history
+            .with(|s| s.get(&id).and_then(|e| s.audio_path(e)))
+            .flatten()
+            .ok_or("No audio was kept for this entry")?;
+        let wav = aks_audio::wav::read_wav(&path).map_err(|e| format!("{e:#}"))?;
+        if wav.sample_rate != aks_core::SAMPLE_RATE || wav.channels != 1 {
+            return Err("The kept audio is not 16 kHz mono".to_string());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.pipeline.send(Command::Retranscribe {
+            pcm: wav.samples.into(),
+            reply: tx,
+        });
+        match rx.recv_timeout(RETRANSCRIBE_TIMEOUT) {
+            Ok(Ok(text)) if text.trim().is_empty() => Err("No speech recognized".to_string()),
+            Ok(res) => res.map_err(|e| match e.as_str() {
+                "busy" => "Busy with a dictation; try again in a moment".to_string(),
+                _ => e,
+            }),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("Timed out".to_string()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("The speech engine is not available".to_string())
+            }
+        }
+    })
+    .await
+}
+
+/// App ids for the per-app rules' suggestions: seen in history, then named by rules.
+#[tauri::command]
+pub async fn recent_apps(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    let mut apps = state
+        .history
+        .with(|s| s.recent_apps(50))
+        .unwrap_or_default();
+    for r in &lock(&state.config).apps.rules {
+        if !apps.iter().any(|a| a == &r.app) {
+            apps.push(r.app.clone());
+        }
+    }
+    Ok(apps)
+}
+
+/// The prompt the speech model will get for these (possibly unsaved) vocabulary inputs.
+#[tauri::command]
+pub async fn vocab_preview(initial_prompt: String, words: Vec<String>) -> CmdResult<VocabPrompt> {
+    Ok(aks_core::build_prompt(&initial_prompt, &words))
+}
+
+/// The built-in per-app rules, for "Restore defaults".
+#[tauri::command]
+pub async fn default_app_rules() -> CmdResult<Vec<AppRule>> {
+    Ok(AppStylesConfig::default().rules)
+}
+
+/// Whether the OS will start the app at login (the OS registration is the truth).
+#[tauri::command]
+pub async fn get_autostart(app: AppHandle) -> CmdResult<bool> {
+    crate::autostart::is_enabled(&app)
+}
+
+#[tauri::command]
+pub async fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<()> {
+    crate::autostart::set_enabled(&app, enabled)
+}
+
+#[tauri::command]
 pub async fn open_onboarding(app: AppHandle) -> CmdResult<()> {
     window::open_onboarding(&app).map_err(|e| e.to_string())
 }
@@ -364,6 +531,38 @@ pub async fn open_onboarding(app: AppHandle) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vocab_preview_shape() {
+        let v = serde_json::to_value(aks_core::build_prompt("Hi.", &["Qwen".to_string()])).unwrap();
+        assert_eq!(v["prompt"], "Hi. Qwen.");
+        assert_eq!(v["dropped"], 0);
+        assert!(v["chars"].is_u64());
+        let none = serde_json::to_value(aks_core::build_prompt("", &[])).unwrap();
+        assert!(none["prompt"].is_null());
+    }
+
+    #[test]
+    fn history_view_shape() {
+        let v = serde_json::to_value(HistoryView {
+            entries: vec![],
+            enabled: true,
+            keep_audio: false,
+            current_model: None,
+        })
+        .unwrap();
+        assert_eq!(v["entries"], serde_json::json!([]));
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["keep_audio"], false);
+        assert!(v["current_model"].is_null());
+    }
+
+    #[test]
+    fn default_rules_serialize_as_app_mode() {
+        let v = serde_json::to_value(AppStylesConfig::default().rules).unwrap();
+        assert_eq!(v[0]["mode"], "raw");
+        assert!(v[0]["app"].is_string());
+    }
 
     #[test]
     fn permission_names() {

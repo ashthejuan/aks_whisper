@@ -1,6 +1,7 @@
-//! The settings and onboarding windows, created on demand and reused while open.
+//! The settings, onboarding and history windows, created on demand and reused while open.
 //!
-//! These are ordinary focusable windows; the (future) dictation overlay is not one of them.
+//! These are ordinary focusable windows; the recording overlay (`overlay.rs`) is not one of
+//! them and never goes through [`open`].
 //!
 //! Both windows accept dropped model files/folders: the native drag-drop handler stays on
 //! (Tauri's default) and [`forward_drops`] re-emits drops to the window's own page as
@@ -40,6 +41,7 @@ pub struct DropPayload {
 
 pub const SETTINGS: &str = "settings";
 pub const ONBOARDING: &str = "onboarding";
+pub const HISTORY: &str = "history";
 
 /// Open (or focus) the settings window.
 pub fn open_settings(app: &AppHandle) -> tauri::Result<()> {
@@ -81,6 +83,29 @@ pub fn open_onboarding(app: &AppHandle) -> tauri::Result<()> {
         forward_drops(&win);
     }
     Ok(())
+}
+
+/// Open (or focus) the history window.
+pub fn open_history(app: &AppHandle) -> tauri::Result<()> {
+    open(
+        app,
+        HISTORY,
+        "aks_whisper History",
+        "history.html",
+        560.0,
+        640.0,
+    )
+    .map(|_| ())
+}
+
+/// Like [`open_settings_async`] for the history window.
+pub fn open_history_async(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = open_history(&app) {
+            tracing::error!("cannot open history: {e}");
+        }
+    });
 }
 
 /// Re-emit native drag-drop events to the window's own page in logical coordinates.

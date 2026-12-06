@@ -5,13 +5,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod commands;
 mod downloads;
+mod history;
 mod hotkeys;
 mod llm;
+mod logs;
 mod mic;
 mod model;
 mod models;
+mod overlay;
 mod secrets;
 mod settings;
 mod sink;
@@ -22,17 +26,8 @@ mod window;
 
 use tauri::RunEvent;
 
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
-
 fn run() -> tauri::Result<()> {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be first: a second launch focuses the running instance instead of installing
         // a second set of hooks.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -41,6 +36,11 @@ fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(autostart::plugin());
+    // Non-activating panel for the recording overlay (see `overlay.rs`).
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
@@ -68,6 +68,18 @@ fn run() -> tauri::Result<()> {
             commands::finish_onboarding,
             commands::open_settings,
             commands::open_onboarding,
+            commands::export_logs,
+            commands::history_list,
+            commands::history_copy,
+            commands::history_delete,
+            commands::history_clear,
+            commands::history_retranscribe,
+            commands::recent_apps,
+            commands::open_history,
+            commands::vocab_preview,
+            commands::default_app_rules,
+            commands::get_autostart,
+            commands::set_autostart,
         ])
         .setup(app::setup)
         .build(tauri::generate_context!())?;
@@ -87,6 +99,6 @@ fn run() -> tauri::Result<()> {
 }
 
 fn main() {
-    init_logging();
+    logs::init();
     run().expect("error while running aks_whisper");
 }

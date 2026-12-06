@@ -21,7 +21,7 @@ mod thread_util;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const INJECTED_MARKER: usize = 0x414B_5357; // "AKSW"
 
-pub use frontmost::frontmost_app;
+pub use frontmost::{frontmost_app, frontmost_is_self};
 pub use hotkey::{HookEvent, HookKey, KeyHook};
 pub use insert::{
     DEFAULT_RESTORE_DELAY, InsertError, InsertMethod, InsertOptions, Inserter, paste_text,

@@ -10,6 +10,9 @@
   let languageValid = true;
   let languageCheckSeq = 0;
   let dictText0 = ""; // textarea text matching saved.rewrite.dictionary
+  let wordsText0 = ""; // textarea text matching saved.vocabulary.words
+  let vocabSeq = 0;
+  let vocabTimer = null;
   let pendingTrayMode = null; // tray mode change that arrived while a save was in flight
   let saving = false; // Save stays disabled until the in-flight save returns
 
@@ -23,6 +26,17 @@
     restoreDelay: $("restore-delay"),
     trailingSpace: $("trailing-space"),
     soundCues: $("sound-cues"),
+    soundVolume: $("sound-volume"),
+    overlayEnabled: $("overlay-enabled"),
+    vocabWords: $("vocab-words"),
+    initialPrompt: $("initial-prompt"),
+    appsEnabled: $("apps-enabled"),
+    appsRules: $("apps-rules"),
+    historyEnabled: $("history-enabled"),
+    historyMax: $("history-max"),
+    historyDays: $("history-days"),
+    historyAudio: $("history-audio"),
+    autostart: $("autostart"),
     rwBudget: $("rewrite-budget"),
     rwKeep: $("rewrite-keep"),
     rwGpu: $("rewrite-gpu"),
@@ -73,6 +87,172 @@
     return { entries, ignored };
   }
 
+  const VOCAB_MAX = 500; // VOCAB_PROMPT_MAX_CHARS in aks-core
+  const MAX_WORDS = 200;
+  const MAX_WORD_CHARS = 64;
+  const MAX_RULES = 200;
+  const MAX_APP_CHARS = 256;
+  const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+  function parseWords(text) {
+    return text
+      .split(/\r?\n/)
+      .map((w) => w.trim())
+      .filter((w) => w !== "");
+  }
+
+  // ---------- per-app rules ----------
+
+  /** A rule row: app id input, mode select, remove button. Values are set as properties. */
+  function addRuleRow(app, mode, focus) {
+    const row = document.createElement("div");
+    row.className = "rule-row";
+    row.setAttribute("role", "listitem");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "rule-app";
+    input.value = app;
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.setAttribute("list", "apps-suggest");
+    input.setAttribute("aria-label", "App id");
+    input.placeholder = isMac ? "com.apple.Terminal" : "WindowsTerminal.exe";
+    const select = document.createElement("select");
+    select.className = "rule-mode";
+    select.setAttribute("aria-label", "Mode");
+    for (const [v, label] of [["raw", "Raw"], ["clean", "Clean"], ["structured", "Structured"]]) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label;
+      select.append(o);
+    }
+    select.value = mode;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "quiet";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      row.remove();
+      renderRulesEmpty();
+      onEdit();
+    });
+    row.append(input, select, remove);
+    els.appsRules.append(row);
+    renderRulesEmpty();
+    if (focus) input.focus();
+  }
+
+  function renderRulesEmpty() {
+    const existing = $("apps-rules-empty");
+    const hasRows = els.appsRules.querySelector(".rule-row") !== null;
+    if (hasRows && existing) existing.remove();
+    if (!hasRows && !existing) {
+      const p = document.createElement("p");
+      p.id = "apps-rules-empty";
+      p.className = "rules-empty";
+      p.textContent = "No rules. Every app uses the rewrite mode above.";
+      els.appsRules.append(p);
+    }
+  }
+
+  function fillRules(rules) {
+    els.appsRules.textContent = "";
+    for (const r of rules || []) addRuleRow(r.app, r.mode, false);
+    renderRulesEmpty();
+  }
+
+  /** Rules from the rows. Blank rows are ignored (a fresh "Add rule" row is not an edit). */
+  function collectRules() {
+    const out = [];
+    els.appsRules.querySelectorAll(".rule-row").forEach((row) => {
+      const app = row.querySelector(".rule-app").value.trim();
+      if (app !== "") out.push({ app, mode: row.querySelector(".rule-mode").value });
+    });
+    return out;
+  }
+
+  function checkRules() {
+    const rules = collectRules();
+    let msg = "";
+    let blank = 0;
+    els.appsRules.querySelectorAll(".rule-row").forEach((row) => {
+      const input = row.querySelector(".rule-app");
+      const v = input.value.trim();
+      let bad = false;
+      if (v === "") blank += 1;
+      else if (/\s/.test(v) || CONTROL_CHARS.test(v)) {
+        bad = true;
+        msg = "An app id cannot contain spaces.";
+      } else if (v.length > MAX_APP_CHARS) {
+        bad = true;
+        msg = `An app id can have at most ${MAX_APP_CHARS} characters.`;
+      }
+      input.setAttribute("aria-invalid", bad ? "true" : "false");
+    });
+    if (!msg && rules.length > MAX_RULES) msg = `At most ${MAX_RULES} rules.`;
+    if (msg) setMsg($("apps-msg"), msg, "error");
+    else setMsg($("apps-msg"), blank ? "Blank rows are ignored." : "", blank ? "warn" : "");
+    return !msg;
+  }
+
+  async function loadSuggestions() {
+    try {
+      const apps = await invoke("recent_apps");
+      const list = $("apps-suggest");
+      list.textContent = "";
+      for (const a of apps) {
+        const o = document.createElement("option");
+        o.value = a;
+        list.append(o);
+      }
+    } catch (_) {
+      /* suggestions are optional */
+    }
+  }
+
+  // ---------- vocabulary ----------
+
+  function checkVocab(preview) {
+    const words = parseWords(els.vocabWords.value);
+    let msg = "";
+    if (words.length > MAX_WORDS) msg = `At most ${MAX_WORDS} words.`;
+    else if (words.some((w) => w.length > MAX_WORD_CHARS))
+      msg = `A word can have at most ${MAX_WORD_CHARS} characters. Put one word or name per line.`;
+    else if (words.some((w) => CONTROL_CHARS.test(w))) msg = "Words cannot contain control characters.";
+    els.vocabWords.setAttribute("aria-invalid", msg ? "true" : "false");
+    if (msg) {
+      setMsg($("vocab-meter"), msg, "error");
+      return false;
+    }
+    if (preview) schedulePreview(words);
+    return true;
+  }
+
+  function schedulePreview(words) {
+    clearTimeout(vocabTimer);
+    vocabTimer = setTimeout(() => showPreview(words), 150);
+  }
+
+  async function showPreview(words) {
+    const seq = ++vocabSeq;
+    const meter = $("vocab-meter");
+    try {
+      const p = await invoke("vocab_preview", { initialPrompt: els.initialPrompt.value, words });
+      if (seq !== vocabSeq) return;
+      if (!p.prompt && words.length === 0) {
+        setMsg(meter, "", "");
+        return;
+      }
+      const dropped =
+        p.dropped > 0
+          ? ` · ${p.dropped} ${p.dropped === 1 ? "word doesn't" : "words don't"} fit`
+          : "";
+      setMsg(meter, `${p.chars} of ${VOCAB_MAX} characters${dropped}`, p.dropped > 0 ? "warn" : "");
+    } catch (_) {
+      if (seq === vocabSeq) setMsg(meter, "", "");
+    }
+  }
+
   function fill(cfg) {
     els.language.value = cfg.stt.language || "";
     els.useGpu.checked = !!cfg.stt.use_gpu;
@@ -85,6 +265,22 @@
     els.restoreDelay.value = cfg.insertion.restore_delay_ms;
     els.trailingSpace.checked = !!cfg.insertion.trailing_space;
     els.soundCues.checked = !!cfg.ui.sound_cues;
+    els.soundVolume.value = cfg.ui.sound_volume != null ? cfg.ui.sound_volume : 35;
+    const ov = cfg.ui.overlay || {};
+    els.overlayEnabled.checked = ov.enabled !== false;
+    setRadio("overlay-position", ov.position || "bottom_center");
+    els.initialPrompt.value = cfg.stt.initial_prompt || "";
+    wordsText0 = ((cfg.vocabulary && cfg.vocabulary.words) || []).join("\n");
+    els.vocabWords.value = wordsText0;
+    const ap = cfg.apps || {};
+    els.appsEnabled.checked = ap.enabled !== false;
+    fillRules(ap.rules);
+    const h = cfg.history || {};
+    els.historyEnabled.checked = h.enabled !== false;
+    els.historyMax.value = h.max_entries != null ? h.max_entries : 100;
+    els.historyDays.value = h.max_days != null ? h.max_days : 30;
+    els.historyAudio.checked = !!h.keep_audio;
+    syncDependents();
     const rw = cfg.rewrite || {};
     setRadio("rewrite-mode", rw.mode || "clean");
     els.rwBudget.value = rw.budget_ms != null ? rw.budget_ms : 2000;
@@ -94,6 +290,21 @@
     dictText0 = formatDictionary(rw.dictionary);
     els.rwDict.value = dictText0;
     showRewriteModeHint();
+  }
+
+  /** Dim and disable controls that depend on a checkbox. */
+  function syncDependents() {
+    const ov = els.overlayEnabled.checked;
+    document.querySelectorAll('input[name="overlay-position"]').forEach((r) => (r.disabled = !ov));
+    $("overlay-position-field").classList.toggle("is-off", !ov);
+    els.soundVolume.disabled = !els.soundCues.checked;
+    $("sound-volume-field").classList.toggle("is-off", !els.soundCues.checked);
+    $("sound-volume-value").textContent = `${els.soundVolume.value}%`;
+    els.soundVolume.setAttribute("aria-valuetext", `${els.soundVolume.value} percent`);
+    const apps = els.appsEnabled.checked;
+    $("apps-rules-field").classList.toggle("is-off", !apps);
+    const h = els.historyEnabled.checked;
+    for (const el of [els.historyMax, els.historyDays, els.historyAudio]) el.disabled = !h;
   }
 
   function collect() {
@@ -110,6 +321,34 @@
     cfg.insertion.restore_delay_ms = Number(els.restoreDelay.value);
     cfg.insertion.trailing_space = els.trailingSpace.checked;
     cfg.ui.sound_cues = els.soundCues.checked;
+    cfg.ui.sound_volume = Number(els.soundVolume.value);
+    cfg.ui.overlay = Object.assign({}, cfg.ui.overlay, {
+      enabled: els.overlayEnabled.checked,
+      position: radio("overlay-position") || "bottom_center",
+    });
+    cfg.stt.initial_prompt = els.initialPrompt.value.trim();
+    cfg.vocabulary = Object.assign({}, cfg.vocabulary, {
+      // Untouched text keeps the saved words verbatim.
+      words:
+        els.vocabWords.value === wordsText0
+          ? (saved.vocabulary && saved.vocabulary.words) || []
+          : parseWords(els.vocabWords.value),
+    });
+    cfg.apps = Object.assign({}, cfg.apps, {
+      enabled: els.appsEnabled.checked,
+      rules: collectRules(),
+    });
+    cfg.history = Object.assign({}, cfg.history, {
+      enabled: els.historyEnabled.checked,
+      // While history is off the (unvalidated) limits are not edited: keep the saved ones.
+      max_entries: els.historyEnabled.checked
+        ? Number(els.historyMax.value)
+        : saved.history?.max_entries ?? 100,
+      max_days: els.historyEnabled.checked
+        ? Number(els.historyDays.value)
+        : saved.history?.max_days ?? 30,
+      keep_audio: els.historyAudio.checked,
+    });
     // ctx_size and any other unknown rewrite fields are kept from `saved`.
     cfg.rewrite = Object.assign({}, cfg.rewrite, {
       mode: radio("rewrite-mode") || "raw",
@@ -199,8 +438,14 @@
     const b = checkNumber(els.restoreDelay, $("restore-delay-msg"), 5000);
     const c = checkRange(els.rwBudget, $("rewrite-budget-msg"), 300, 10000);
     const d = checkRange(els.rwKeep, $("rewrite-keep-msg"), 0, 1440);
+    // The history limits only matter (and only validate) while history is on.
+    const hOn = els.historyEnabled.checked;
+    const e = !hOn || checkRange(els.historyMax, $("history-max-msg"), 1, 1000);
+    const f = !hOn || checkRange(els.historyDays, $("history-days-msg"), 0, 3650);
     checkDictionary();
-    return a && b && c && d;
+    const g = checkVocab();
+    const h = checkRules();
+    return a && b && c && d && e && f && g && h;
   }
 
   function updateSave() {
@@ -348,20 +593,33 @@
     pollRewrite();
   }
 
-  /** The tray changed the rewrite mode: update only that control, keep other edits. */
+  /** The tray changed the rewrite mode or microphone: update only those controls, keep other edits. */
   async function onConfigChanged(payload) {
-    let mode = payload && payload.rewrite && payload.rewrite.mode;
-    if (!mode) {
+    let cfg = payload && payload.rewrite ? payload : null;
+    if (!cfg) {
       try {
-        const cfg = await invoke("get_config");
-        mode = cfg && cfg.rewrite && cfg.rewrite.mode;
+        cfg = await invoke("get_config");
       } catch (_) {
         return; // the next Save or reload picks it up
       }
     }
-    if (!mode || !saved) return;
-    if (saving) pendingTrayMode = mode;
-    else applyTrayMode(mode);
+    if (!saved || !cfg) return;
+    const mode = cfg.rewrite && cfg.rewrite.mode;
+    if (mode) {
+      if (saving) pendingTrayMode = mode;
+      else applyTrayMode(mode);
+    }
+    if (cfg.audio) syncTrayDevice(cfg.audio.device || null);
+  }
+
+  /** A tray mic switch must not be undone by the next Save. Unsaved picker edits win. */
+  function syncTrayDevice(device) {
+    const old = (saved.audio && saved.audio.device) || null;
+    if (device === old) return;
+    const untouched = els.device.value === (old || "");
+    saved.audio = Object.assign({}, saved.audio, { device });
+    if (untouched) loadDevices(device).then(updateSave);
+    else updateSave();
   }
 
   // ---------- shortcut recording ----------
@@ -491,6 +749,7 @@
     if (els.save.disabled || saving) return;
     const cfg = collect();
     const dictText = els.rwDict.value;
+    const wordsText = els.vocabWords.value;
     saving = true;
     els.save.disabled = true;
     setMsg(els.saveMsg, "Saving…", "");
@@ -498,6 +757,7 @@
       const res = await invoke("save_config", { config: cfg });
       saved = cfg;
       dictText0 = dictText;
+      wordsText0 = wordsText;
       if (res.warnings.length) setMsg(els.saveMsg, res.warnings.join(" "), "warn");
       else setMsg(els.saveMsg, "Saved", "");
     } catch (err) {
@@ -526,6 +786,38 @@
     updateSave();
   }
 
+  // ---------- start at login (applies immediately; the OS registration is the truth) ----------
+
+  async function loadAutostart() {
+    try {
+      els.autostart.checked = await invoke("get_autostart");
+      els.autostart.disabled = false;
+      setMsg($("autostart-msg"), "", "");
+    } catch (err) {
+      els.autostart.disabled = true;
+      setMsg($("autostart-msg"), `Could not read the login setting: ${err}`, "warn");
+    }
+  }
+
+  async function onAutostart() {
+    const want = els.autostart.checked;
+    const msg = $("autostart-msg");
+    els.autostart.disabled = true;
+    try {
+      await invoke("set_autostart", { enabled: want });
+      setMsg(msg, want ? "Will start at login" : "Will not start at login", "ok");
+    } catch (err) {
+      setMsg(msg, `Could not change it: ${err}`, "error");
+    }
+    // Show what the OS now says, not what was asked for.
+    try {
+      els.autostart.checked = await invoke("get_autostart");
+    } catch (_) {
+      els.autostart.checked = !want;
+    }
+    els.autostart.disabled = false;
+  }
+
   async function init() {
     const [cfg, status] = await Promise.all([
       invoke("get_config"),
@@ -538,6 +830,11 @@
     await checkHotkey();
     await checkLanguage();
     if (isMac) $("permissions-field").hidden = false;
+    // Only macOS can set the cue volume (Windows follows the system sound volume).
+    $("sound-volume-field").hidden = !isMac;
+    loadSuggestions();
+    loadAutostart();
+    checkVocab(true);
 
     $("form").addEventListener("submit", save);
     $("form").addEventListener("input", onEdit);
@@ -551,6 +848,46 @@
     $("open-permissions").addEventListener("click", () =>
       invoke("open_onboarding").catch(() => {}),
     );
+    els.initialPrompt.addEventListener("input", () => checkVocab(true));
+    els.vocabWords.addEventListener("input", () => checkVocab(true));
+    [els.overlayEnabled, els.soundCues, els.soundVolume, els.appsEnabled, els.historyEnabled].forEach(
+      (c) => c.addEventListener("input", syncDependents),
+    );
+    $("apps-add").addEventListener("click", () => {
+      addRuleRow("", "raw", true);
+      onEdit();
+    });
+    $("apps-reset").addEventListener("click", async () => {
+      if (!confirm("Replace all rules with the built-in defaults?")) return;
+      try {
+        fillRules(await invoke("default_app_rules"));
+        onEdit();
+      } catch (err) {
+        setMsg($("apps-msg"), String(err), "error");
+      }
+    });
+    $("history-open").addEventListener("click", () => invoke("open_history").catch(() => {}));
+    $("history-clear").addEventListener("click", async () => {
+      const msg = $("history-clear-msg");
+      if (!confirm("Delete all history, including any saved audio? This cannot be undone.")) return;
+      try {
+        await invoke("history_clear");
+        setMsg(msg, "History cleared", "ok");
+      } catch (err) {
+        setMsg(msg, String(err), "error");
+      }
+    });
+    els.autostart.addEventListener("change", onAutostart);
+    $("export-logs").addEventListener("click", async () => {
+      const msg = $("export-logs-msg");
+      setMsg(msg, "", "");
+      try {
+        const path = await invoke("export_logs");
+        if (path) setMsg(msg, `Saved to ${path}`, "ok");
+      } catch (err) {
+        setMsg(msg, String(err), "error");
+      }
+    });
     listen("status", renderStatus);
     window.aks.safeListen("config-changed", onConfigChanged);
     document.querySelectorAll('input[name="rewrite-mode"]').forEach((r) =>

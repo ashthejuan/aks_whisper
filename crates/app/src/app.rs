@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use aks_audio::EnergyVad;
+use aks_audio::{EnergyVad, MicProbe};
 use aks_core::HotkeyConfig;
 use aks_core::{
     Command, Config, InsertFailure, Pipeline, PipelineEvent, PipelineHandle, PipelineState,
@@ -26,9 +26,11 @@ use aks_platform::permissions::{self, PermissionState, PermissionStatus};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::downloads::Downloads;
+use crate::history::{self, HistoryHandle, HistoryMsg};
 use crate::hotkeys::{HotkeyCtx, Hotkeys};
 use crate::llm::{self, LlmRuntime};
-use crate::mic::LazyMic;
+use crate::mic::{FallbackTracker, LazyMic};
+use crate::overlay::{self, Overlay};
 use crate::settings::{self, Changes};
 use crate::sink::AppSink;
 use crate::sound::{self, Cue};
@@ -59,6 +61,10 @@ pub enum UiMsg {
     MicError(Option<String>),
     /// Status changed elsewhere; re-render.
     Refresh,
+    /// A fresh input device list from the `aks-devices` thread.
+    Devices(Vec<String>),
+    /// Rebuild the tray's Recent and Microphone submenus (a click may have toggled a check).
+    RebuildMenus,
 }
 
 /// Sender side of the UI channel (cheap to clone, usable from any thread).
@@ -165,6 +171,12 @@ pub struct AppState {
     pub llm: LlmRuntime,
     /// The tray's rewrite-mode check items.
     pub mode_menu: ModeMenu,
+    /// Dictation history (writes go through its worker thread).
+    pub history: HistoryHandle,
+    /// Input level and device of the microphone; shared by every rebuilt mic.
+    pub mic_probe: MicProbe,
+    /// The recording pill.
+    pub overlay: Overlay,
     /// Set once [`shutdown`] has started.
     shutting_down: AtomicBool,
     last_hook_retry: Mutex<Option<Instant>>,
@@ -259,7 +271,8 @@ impl AppState {
         tracing::info!(?before, ?now, "microphone permission changed");
         if now == PermissionState::Granted && before.is_some() {
             let cfg = lock(&self.config).clone();
-            let (mic, err) = LazyMic::new(settings::mic_config(&cfg), self.ui.clone());
+            let (mic, err) =
+                LazyMic::new(settings::mic_config(&cfg, &self.mic_probe), self.ui.clone());
             self.pipeline.send(Command::ReplaceAudio(Box::new(mic)));
             lock(&self.status).mic_error = err;
         }
@@ -355,12 +368,14 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     let use_gpu = config.stt.use_gpu;
 
+    let (history, history_rx) = HistoryHandle::new();
     let (ui_tx, ui_rx) = mpsc::channel();
     if let Some(w) = warning {
         tracing::warn!("{w}");
         let _ = ui_tx.send(UiMsg::Notice(w));
     }
-    let (mic, mic_error) = LazyMic::new(settings::mic_config(&config), ui_tx.clone());
+    let mic_probe = MicProbe::new();
+    let (mic, mic_error) = LazyMic::new(settings::mic_config(&config, &mic_probe), ui_tx.clone());
     let events = ui_tx.clone();
     let pipeline = Pipeline::spawn(
         Box::new(mic),
@@ -371,6 +386,9 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = events.send(UiMsg::Pipeline(ev));
         },
     );
+    pipeline.send(Command::SetAppProbe(Some(Arc::new(
+        aks_platform::frontmost_app,
+    ))));
     tracing::info!("pipeline started");
     let hotkey_ctx = HotkeyCtx::new(pipeline.clone(), config.hotkey.mode, ui_tx.clone());
     let (tray, mode_menu) = Tray::build(&handle, config.rewrite.mode)?;
@@ -406,11 +424,21 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         model_gen: Mutex::new(ModelGen::default()),
         llm: LlmRuntime::default(),
         mode_menu,
+        history,
+        mic_probe,
+        overlay: Overlay::default(),
         shutting_down: AtomicBool::new(false),
         last_hook_retry: Mutex::new(None),
         mic_perm: Mutex::new(Some(perms.microphone)),
         ui: ui_tx.clone(),
     });
+
+    // Created hidden now (on the main thread), so showing it at hotkey-down is instant.
+    overlay::create_at_startup(&handle, &handle.state::<AppState>());
+
+    history::spawn_worker(&handle, history_rx);
+    // Retention may have shrunk since the last run.
+    handle.state::<AppState>().history.send(HistoryMsg::Prune);
 
     let ui_handle = handle.clone();
     std::thread::Builder::new()
@@ -455,24 +483,47 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// main thread. Only the fields the window owns are taken from `incoming`. Returns
 /// non-fatal warnings for the UI.
 pub fn apply_config(app: &AppHandle, incoming: &Config) -> Result<Vec<String>, String> {
+    commit_config(app, |cfg| settings::merge_owned(cfg, incoming)).map(|(_, warnings)| warnings)
+}
+
+/// Mutate the config through the same validate / atomic save / apply path as the settings
+/// window, then tell every window (`config-changed`). Blocking: run it off the main thread.
+/// Returns non-fatal warnings.
+pub fn update_config(app: &AppHandle, f: impl FnOnce(&mut Config)) -> Result<Vec<String>, String> {
+    let (next, warnings) = commit_config(app, |cfg| {
+        let mut next = cfg.clone();
+        f(&mut next);
+        next
+    })?;
+    let _ = app.emit(llm::CONFIG_CHANGED, &next);
+    Ok(warnings)
+}
+
+/// Under `apply_lock`: build the next config from the current one, validate, save
+/// atomically, swap it in and apply what changed. Returns the new config and warnings.
+fn commit_config(
+    app: &AppHandle,
+    make: impl FnOnce(&Config) -> Config,
+) -> Result<(Config, Vec<String>), String> {
     let state = app.state::<AppState>();
     let _apply = lock(&state.apply_lock);
     let path = state
         .config_path
         .clone()
         .ok_or("no config directory on this system; cannot save")?;
-    let (merged, changes) = {
+    let (next, changes) = {
         let mut cfg = lock(&state.config);
-        let merged = settings::merge_owned(&cfg, incoming);
-        settings::validate(&merged)?;
+        let next = make(&cfg);
+        settings::validate(&next)?;
         // Compares the effective speech models (including the dev default).
-        let changes = settings::diff(&cfg, &merged, state.dev_model.as_deref());
-        merged.save(&path).map_err(|e| format!("{e:#}"))?;
-        *cfg = merged.clone();
-        (merged, changes)
+        let changes = settings::diff(&cfg, &next, state.dev_model.as_deref());
+        next.save(&path).map_err(|e| format!("{e:#}"))?;
+        *cfg = next.clone();
+        (next, changes)
     };
     tracing::info!(?changes, "settings saved");
-    Ok(apply_changes(app, &state, &merged, changes))
+    let warnings = apply_changes(app, &state, &next, changes);
+    Ok((next, warnings))
 }
 
 fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -> Vec<String> {
@@ -481,6 +532,12 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         state
             .pipeline
             .send(Command::SetOptions(settings::pipeline_options(cfg)));
+    }
+    if ch.history {
+        state.history.send(HistoryMsg::Prune);
+    }
+    if ch.overlay {
+        overlay::on_config(app, state, cfg);
     }
     if ch.vad {
         let vad = EnergyVad::new(settings::vad_config(cfg));
@@ -491,7 +548,10 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         state.pipeline.send(Command::ReplaceSink(Box::new(sink)));
     }
     if ch.audio {
-        let (mic, err) = LazyMic::new(settings::mic_config(cfg), state.ui.clone());
+        let (mic, err) = LazyMic::new(
+            settings::mic_config(cfg, &state.mic_probe),
+            state.ui.clone(),
+        );
         state.pipeline.send(Command::ReplaceAudio(Box::new(mic)));
         if let Some(e) = &err {
             warnings.push(format!("Microphone: {e}"));
@@ -620,6 +680,8 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
         return;
     };
     let mut notice_seq = 0u64;
+    let mut menus = MenuSync::default();
+    spawn_device_lister(app, tx);
     let mut last_check = Instant::now();
     loop {
         let received = match rx.recv_timeout(RECHECK_EVERY) {
@@ -636,7 +698,10 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
         let msg = match received {
             Some(m) => m,
             None if changed => UiMsg::Refresh,
-            None => continue,
+            None => {
+                sync_menus(app, &state, tray, &mut menus);
+                continue;
+            }
         };
         match msg {
             UiMsg::Pipeline(ev) => on_pipeline_event(app, &state, ev),
@@ -665,7 +730,10 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
             }
             UiMsg::MicError(e) => lock(&state.status).mic_error = e,
             UiMsg::Refresh => {}
+            UiMsg::Devices(d) => menus.devices = d,
+            UiMsg::RebuildMenus => tray.invalidate_menus(),
         }
+        sync_menus(app, &state, tray, &mut menus);
         let (view, glyph) = {
             let s = lock(&state.status);
             (s.view(), s.glyph())
@@ -674,6 +742,78 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
         tray.update(&view.line, glyph, has_text);
         // Only the settings window shows live status; the view carries no transcript text.
         let _ = app.emit_to(window::SETTINGS, "status", &view);
+    }
+}
+
+/// How often the input device list is re-read while idle.
+const DEVICE_REFRESH_EVERY: Duration = Duration::from_secs(10);
+/// Entries in the tray's Recent submenu.
+const RECENT_COUNT: usize = 5;
+
+/// UI-thread state for the tray's Recent and Microphone submenus and fallback notices.
+#[derive(Default)]
+struct MenuSync {
+    devices: Vec<String>,
+    fallback: FallbackTracker,
+}
+
+/// Re-list input devices every [`DEVICE_REFRESH_EVERY`] while the pipeline is idle, on a
+/// dedicated thread: CoreAudio enumeration can block for a while (Bluetooth headsets) and
+/// must not delay the overlay or tray. One thread, so at most one listing is ever in flight;
+/// results go to the UI thread as [`UiMsg::Devices`].
+fn spawn_device_lister(app: &AppHandle, tx: &UiSender) {
+    let app = app.clone();
+    let tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("aks-devices".into())
+        .spawn(move || {
+            loop {
+                let idle = app
+                    .try_state::<AppState>()
+                    .is_some_and(|s| lock(&s.status).pipeline == PipelineState::Idle);
+                if idle {
+                    match aks_audio::list_input_devices() {
+                        Ok(d) => {
+                            if tx.send(UiMsg::Devices(d)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => tracing::debug!("listing input devices failed: {e:#}"),
+                    }
+                }
+                std::thread::sleep(DEVICE_REFRESH_EVERY);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the device listing thread: {e}");
+    }
+}
+
+/// Keep the submenus and microphone notices current. Cheap when nothing changed: a
+/// submenu is rebuilt (on the main thread) only when its content differs.
+fn sync_menus(app: &AppHandle, state: &AppState, tray: &Tray, menus: &mut MenuSync) {
+    let recent = state
+        .history
+        .with(|h| {
+            h.entries()
+                .iter()
+                .take(RECENT_COUNT)
+                .map(|e| (e.id.clone(), crate::tray::recent_label(&e.text)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    tray.sync_recent(app, recent);
+
+    let configured = lock(&state.config).audio.device.clone();
+    tray.sync_mics(
+        app,
+        crate::mic::device_rows(&menus.devices, configured.as_deref()),
+    );
+    if let Some(notice) = menus
+        .fallback
+        .observe(state.mic_probe.device().as_ref(), configured.as_deref())
+    {
+        let _ = state.ui.send(UiMsg::Notice(notice));
     }
 }
 
@@ -689,7 +829,14 @@ fn is_busy(s: &PipelineState) -> bool {
 
 /// Apply one pipeline event to the status; play cues; manage the Escape fallback.
 fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
-    let cues = lock(&state.config).ui.sound_cues;
+    let (cues, volume, history_on) = {
+        let cfg = lock(&state.config);
+        (cfg.ui.sound_cues, cfg.ui.sound_volume, cfg.history.enabled)
+    };
+    if history_on && let Some((entry, speech)) = history::entry_from_event(&ev, history::now_ms()) {
+        state.history.send(HistoryMsg::Record(entry, speech));
+    }
+    overlay::on_event(app, state, &ev);
     match ev {
         PipelineEvent::State(new) => {
             let prev = std::mem::replace(&mut lock(&state.status).pipeline, new.clone());
@@ -699,11 +846,11 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
                     // A recording got past the secure-input check: re-evaluate the problem.
                     recheck_problem(state);
                     if cues {
-                        sound::play(app, Cue::Start);
+                        sound::play(app, Cue::Start, volume);
                     }
                 }
                 PipelineState::Transcribing if cues && prev == PipelineState::Recording => {
-                    sound::play(app, Cue::Stop)
+                    sound::play(app, Cue::Stop, volume)
                 }
                 PipelineState::Error(m) => {
                     tracing::warn!("pipeline error: {m}");
@@ -715,12 +862,17 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
                 lock(&state.hotkeys).set_escape_fallback(is_busy(&new));
             }
         }
+        PipelineEvent::Started { app, mode } => {
+            // The overlay handled it above; the app id is not logged beyond debug.
+            tracing::debug!(?app, ?mode, "recording started");
+        }
         PipelineEvent::Transcript {
             text,
             audio_ms,
             stt_ms,
             total_ms,
             rewrite,
+            ..
         } => {
             let chars = text.chars().count();
             let (kind, llm_ms, reason) = llm::describe(&rewrite);
@@ -740,7 +892,7 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
             // Insertion worked, so whatever blocked it before is gone.
             s.insert_problem = None;
         }
-        PipelineEvent::InsertFailed { reason, text } => {
+        PipelineEvent::InsertFailed { reason, text, .. } => {
             tracing::warn!(%reason, chars = text.chars().count(), "insertion failed");
             *lock(&state.last_text) = Some(text);
             match reason {

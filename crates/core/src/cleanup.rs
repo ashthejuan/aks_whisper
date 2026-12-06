@@ -400,11 +400,13 @@ fn fold(w: &str) -> String {
     w.to_lowercase().replace('\u{2019}', "'")
 }
 
-/// Collapse immediate repeats of [`STUTTER_WORDS`] ("the the" -> "the"), keeping the first.
+/// Collapse immediate repeats of [`STUTTER_WORDS`] ("the the" -> "the") and consecutive
+/// 2- to 8-word phrase repeats ("it looks cool in a demo it looks cool in a demo" ->
+/// "it looks cool in a demo"), keeping the first.
 fn collapse_repeats(toks: Vec<Tok>) -> Vec<Tok> {
-    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut single: Vec<Tok> = Vec::with_capacity(toks.len());
     for tok in toks {
-        let repeat = match (out.last(), &tok) {
+        let repeat = match (single.last(), &tok) {
             (Some(Tok::Word(prev)), Tok::Word(cur)) => {
                 let cur = fold(cur);
                 fold(prev) == cur && STUTTER_WORDS.contains(&cur.as_str())
@@ -412,10 +414,55 @@ fn collapse_repeats(toks: Vec<Tok>) -> Vec<Tok> {
             _ => false,
         };
         if !repeat {
-            out.push(tok);
+            single.push(tok);
+        }
+    }
+    collapse_phrase_repeats(single)
+}
+
+/// Collapse immediate 2- to 8-word phrase repeats when all tokens are words (no punctuation
+/// between them) and the phrase contains at least two distinct words.
+fn collapse_phrase_repeats(toks: Vec<Tok>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let mut skipped = false;
+        for n in (2..=8).rev() {
+            if out.len() >= n
+                && i + n <= toks.len()
+                && phrase_repeats(&out[out.len() - n..], &toks[i..i + n])
+            {
+                i += n;
+                skipped = true;
+                break;
+            }
+        }
+        if !skipped {
+            out.push(toks[i].clone());
+            i += 1;
         }
     }
     out
+}
+
+fn phrase_repeats(a: &[Tok], b: &[Tok]) -> bool {
+    let mut first: Option<String> = None;
+    let mut has_distinct = false;
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        let (Tok::Word(wa), Tok::Word(wb)) = (ta, tb) else {
+            return false;
+        };
+        let fa = fold(wa);
+        if fa != fold(wb) {
+            return false;
+        }
+        match &first {
+            None => first = Some(fa),
+            Some(f) if *f != fa => has_distinct = true,
+            _ => {}
+        }
+    }
+    has_distinct
 }
 
 /// `i`, `i'm`, `i've`, `i'll`, `i'd` -> capital I.
@@ -593,6 +640,102 @@ fn apply_dictionary(toks: Vec<Tok>, dictionary: &[Replacement]) -> Vec<Tok> {
         }
     }
     out
+}
+
+/// Characters that continue a word for [`apply_replacements`] boundaries.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
+fn eq_ci(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// Byte length of a match of `words` (case-insensitive, joined by spaces/tabs) at the start
+/// of `rest`, or `None`.
+fn match_words(rest: &str, words: &[Vec<char>]) -> Option<usize> {
+    let mut it = rest.char_indices().peekable();
+    for (wi, word) in words.iter().enumerate() {
+        if wi > 0 {
+            let mut gap = 0;
+            while matches!(it.peek(), Some((_, ' ' | '\t'))) {
+                it.next();
+                gap += 1;
+            }
+            if gap == 0 {
+                return None;
+            }
+        }
+        for &wc in word {
+            match it.next() {
+                Some((_, c)) if eq_ci(c, wc) => {}
+                _ => return None,
+            }
+        }
+    }
+    let end = it.peek().map_or(rest.len(), |&(i, _)| i);
+    // The match must end at a word boundary.
+    if rest[end..].chars().next().is_some_and(is_word_char) {
+        return None;
+    }
+    Some(end)
+}
+
+/// Apply `rules` to `text` at string level (used on LLM output, which has no tokens to
+/// reuse). Rules with no words are skipped; the longest `from` goes first. A match is the
+/// `from` words, case-insensitive, separated by spaces/tabs (never a newline), with word
+/// boundaries (neighbours are not alphanumeric, `_` or `'`). Matches overlapping an exact
+/// occurrence of the rule's own `to` are skipped, so rules are idempotent. The replacement
+/// is `to` verbatim; everything else is unchanged.
+pub fn apply_replacements(text: &str, rules: &[Replacement]) -> String {
+    let mut compiled: Vec<(Vec<Vec<char>>, &str)> = rules
+        .iter()
+        .map(|r| {
+            let words: Vec<Vec<char>> = r
+                .from
+                .split_whitespace()
+                .map(|w| w.chars().collect())
+                .collect();
+            (words, r.to.as_str())
+        })
+        .filter(|(w, _)| !w.is_empty())
+        .collect();
+    compiled.sort_by_key(|(w, _)| std::cmp::Reverse(w.iter().map(Vec::len).sum::<usize>()));
+
+    let mut text = text.to_string();
+    for (words, to) in &compiled {
+        let protected: Vec<(usize, usize)> = if to.is_empty() {
+            Vec::new()
+        } else {
+            text.match_indices(to)
+                .map(|(i, m)| (i, i + m.len()))
+                .collect()
+        };
+        let mut out = String::with_capacity(text.len());
+        let mut prev: Option<char> = None;
+        let mut i = 0;
+        while i < text.len() {
+            let c = text[i..].chars().next().unwrap_or(' ');
+            let hit = (!prev.is_some_and(is_word_char))
+                .then(|| match_words(&text[i..], words))
+                .flatten()
+                .filter(|len| !protected.iter().any(|&(s, e)| i < e && s < i + len));
+            match hit {
+                Some(len) => {
+                    out.push_str(to);
+                    prev = text[i..i + len].chars().last();
+                    i += len;
+                }
+                None => {
+                    out.push(c);
+                    prev = Some(c);
+                    i += c.len_utf8();
+                }
+            }
+        }
+        text = out;
+    }
+    text
 }
 
 #[cfg(test)]
@@ -1125,5 +1268,91 @@ mod prepass_tests {
         let d: PrepassOptions = serde_json::from_str("{}").unwrap();
         assert_eq!(d, PrepassOptions::default());
         assert!(d.remove_fillers && d.english && !d.strip_discourse_markers);
+    }
+
+    fn rep(f: &str, t: &str) -> Replacement {
+        Replacement {
+            from: f.into(),
+            to: t.into(),
+        }
+    }
+
+    #[test]
+    fn replacements_case_boundaries_and_multiword() {
+        let r = [rep("aks whisper", "aks_whisper"), rep("github", "GitHub")];
+        assert_eq!(
+            apply_replacements("Try Aks  Whisper, on github.", &r),
+            "Try aks_whisper, on GitHub."
+        );
+        assert_eq!(
+            apply_replacements("githubs xgithub github's", &r),
+            "githubs xgithub github's"
+        );
+        assert_eq!(apply_replacements("(github)", &r), "(GitHub)");
+        assert_eq!(apply_replacements("aks\twhisper", &r), "aks_whisper");
+    }
+
+    #[test]
+    fn replacements_never_cross_newlines() {
+        let r = [rep("aks whisper", "X")];
+        assert_eq!(apply_replacements("aks\nwhisper", &r), "aks\nwhisper");
+        assert_eq!(apply_replacements("a\n\nb  c\n", &r), "a\n\nb  c\n");
+    }
+
+    #[test]
+    fn replacements_protect_own_output() {
+        let r = [rep("whisper", "aks whisper")];
+        assert_eq!(apply_replacements("aks whisper", &r), "aks whisper");
+        assert_eq!(
+            apply_replacements("whisper and aks whisper", &r),
+            "aks whisper and aks whisper"
+        );
+        let gh = [rep("github", "GitHub")];
+        assert_eq!(apply_replacements("Github", &gh), "GitHub");
+        assert_eq!(apply_replacements("GitHub", &gh), "GitHub");
+    }
+
+    #[test]
+    fn replacements_skip_empty_and_delete() {
+        assert_eq!(
+            apply_replacements("keep  me", &[rep("  ", "x"), rep("", "y")]),
+            "keep  me"
+        );
+        assert_eq!(apply_replacements("a foo b", &[rep("foo", "")]), "a  b");
+        assert_eq!(
+            apply_replacements("héllo wörld", &[rep("WÖRLD", "earth")]),
+            "héllo earth"
+        );
+    }
+
+    #[test]
+    fn replacements_longest_first() {
+        let r = [rep("a", "1"), rep("a b", "2")];
+        assert_eq!(apply_replacements("a b a", &r), "2 1");
+    }
+
+    #[test]
+    fn phrase_repeats_collapse_but_not_across_punctuation() {
+        let opts = PrepassOptions::default();
+        assert_eq!(
+            prepass("i just had i just had a crazy idea", &opts),
+            "I just had a crazy idea"
+        );
+        assert_eq!(
+            prepass(
+                "it actually it actually sits and it understands it understands us",
+                &opts
+            ),
+            "It actually sits and it understands us"
+        );
+        assert_eq!(
+            prepass(
+                "sure it looks cool in a demo it looks cool in a demo but",
+                &opts
+            ),
+            "Sure it looks cool in a demo but"
+        );
+        assert_eq!(prepass("very very good", &opts), "Very very good");
+        assert_eq!(prepass("go now, go now", &opts), "Go now, go now");
     }
 }

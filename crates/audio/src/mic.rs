@@ -1,6 +1,6 @@
 //! Long-lived microphone source with a pre-roll ring buffer.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -32,6 +32,8 @@ pub struct MicConfig {
     pub preroll_ms: u32,
     /// Keep the input stream running between utterances (enables pre-roll).
     pub keep_open: bool,
+    /// Shared level/device probe; survives mic rebuilds when the same one is passed again.
+    pub probe: Option<MicProbe>,
 }
 
 impl Default for MicConfig {
@@ -40,8 +42,99 @@ impl Default for MicConfig {
             device: None,
             preroll_ms: 300,
             keep_open: true,
+            probe: None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Level and device probe
+// ---------------------------------------------------------------------------
+
+/// Lowest level shown by the meter (dBFS).
+const LEVEL_FLOOR_DB: f32 = -60.0;
+
+/// Map an RMS amplitude (0..1 full scale) to a 0..1 meter value: -60..0 dBFS, clamped.
+/// Zero, negative and NaN input give 0.
+pub fn normalize_level(rms: f32) -> f32 {
+    if rms.is_nan() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0)
+}
+
+/// The input device a stream is using.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicDevice {
+    pub name: String,
+    /// A named device was requested but was missing, so the default is in use.
+    pub fallback: bool,
+    /// The device name the stream's config asked for (`None` = system default). Lets a
+    /// reader tell a stale report (from a mic built for an older choice) from a current one.
+    pub requested: Option<String>,
+}
+
+#[derive(Default)]
+struct ProbeInner {
+    /// Max RMS since the last read, as `f32` bits (non-negative floats order like integers).
+    peak_rms: AtomicU32,
+    device: Mutex<Option<MicDevice>>,
+}
+
+/// Cheap-to-clone view of the microphone: the loudest recent chunk and the device in use.
+/// The audio callback only touches an atomic.
+#[derive(Clone, Default)]
+pub struct MicProbe(Arc<ProbeInner>);
+
+impl std::fmt::Debug for MicProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicProbe")
+            .field("device", &self.device())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MicProbe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Loudest level since the last call, normalized 0..1; resets the peak.
+    pub fn take_level(&self) -> f32 {
+        let bits = self.0.peak_rms.swap(0, Ordering::Relaxed);
+        normalize_level(f32::from_bits(bits))
+    }
+
+    /// The device of the installed stream, once one is installed.
+    pub fn device(&self) -> Option<MicDevice> {
+        lock(&self.0.device).clone()
+    }
+
+    /// Record a chunk's RMS. Realtime-safe: one atomic op.
+    fn record_rms(&self, rms: f32) {
+        // Positive finite floats compare like their bit patterns; NaN is ignored.
+        if rms > 0.0 && rms.is_finite() {
+            self.0.peak_rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn set_device(&self, name: &str, fallback: bool, requested: Option<&str>) {
+        *lock(&self.0.device) = Some(MicDevice {
+            name: name.to_string(),
+            fallback,
+            requested: requested.map(str::to_string),
+        });
+    }
+}
+
+/// RMS of a chunk; no allocation.
+fn chunk_rms(data: &[f32]) -> f32 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = data.iter().map(|s| s * s).sum();
+    (sum / data.len() as f32).sqrt()
 }
 
 // ---------------------------------------------------------------------------
@@ -256,11 +349,12 @@ fn build_stream(
     format: SampleFormat,
     shared: &Arc<Shared>,
     epoch: u64,
+    probe: Option<MicProbe>,
 ) -> Result<Stream> {
     match format {
-        SampleFormat::F32 => build_typed::<f32>(device, config, shared, epoch),
-        SampleFormat::I16 => build_typed::<i16>(device, config, shared, epoch),
-        SampleFormat::U16 => build_typed::<u16>(device, config, shared, epoch),
+        SampleFormat::F32 => build_typed::<f32>(device, config, shared, epoch, probe),
+        SampleFormat::I16 => build_typed::<i16>(device, config, shared, epoch, probe),
+        SampleFormat::U16 => build_typed::<u16>(device, config, shared, epoch, probe),
         other => Err(anyhow!("unsupported input sample format: {other:?}")),
     }
 }
@@ -270,6 +364,7 @@ fn build_typed<T>(
     config: &StreamConfig,
     shared: &Arc<Shared>,
     epoch: u64,
+    probe: Option<MicProbe>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -285,6 +380,9 @@ where
         }
         scratch.clear();
         scratch.extend(data.iter().map(|s| s.to_sample::<f32>()));
+        if let Some(p) = &probe {
+            p.record_rms(chunk_rms(&scratch));
+        }
         // Short lock; recover from poisoning. Never panic or log here.
         lock(&data_shared.asm).push(&scratch);
     };
@@ -311,7 +409,14 @@ impl Core {
         let config = supported.config();
         tracing::info!(device = %name, ?config, ?format, "opening input stream");
         let epoch = self.shared.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let stream = build_stream(&device, &config, format, &self.shared, epoch)?;
+        let stream = build_stream(
+            &device,
+            &config,
+            format,
+            &self.shared,
+            epoch,
+            self.cfg.probe.clone(),
+        )?;
         stream.play().context("starting input stream")?;
         Ok(Built {
             open: OpenStream {
@@ -346,6 +451,13 @@ impl Core {
         );
         self.shared.dead.store(false, Ordering::SeqCst);
         self.shared.current_gen.store(built.epoch, Ordering::SeqCst);
+        if let Some(p) = &self.cfg.probe {
+            p.set_device(
+                &built.open.name,
+                built.open.fallback,
+                self.cfg.device.as_deref(),
+            );
+        }
         *slot = Some(built.open); // the old stream is dropped here
     }
 
@@ -607,6 +719,58 @@ mod tests {
         a.push(&[1.0]);
         a.discard();
         assert!(a.take().samples.is_empty());
+    }
+
+    #[test]
+    fn normalize_level_maps_db_range() {
+        assert_eq!(normalize_level(0.0), 0.0);
+        assert_eq!(normalize_level(f32::NAN), 0.0);
+        assert_eq!(normalize_level(-0.5), 0.0);
+        assert!((normalize_level(1.0) - 1.0).abs() < 1e-6);
+        assert!(normalize_level(2.0) <= 1.0);
+        assert!(normalize_level(0.001).abs() < 1e-5); // -60 dB
+        assert_eq!(normalize_level(1e-6), 0.0);
+        assert!((normalize_level(0.0316228) - 0.5).abs() < 1e-3); // -30 dB
+    }
+
+    #[test]
+    fn probe_keeps_max_then_resets() {
+        let p = MicProbe::new();
+        assert_eq!(p.take_level(), 0.0);
+        p.record_rms(0.01);
+        p.record_rms(0.1);
+        p.record_rms(0.05);
+        p.record_rms(f32::NAN);
+        let first = p.take_level();
+        assert!((first - normalize_level(0.1)).abs() < 1e-6);
+        assert_eq!(p.take_level(), 0.0);
+        // Clones share state.
+        let q = p.clone();
+        q.record_rms(1.0);
+        assert!((p.take_level() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn probe_device_is_set_and_replaced() {
+        let p = MicProbe::new();
+        assert_eq!(p.device(), None);
+        p.set_device("USB Mic", false, Some("USB Mic"));
+        assert_eq!(
+            p.device(),
+            Some(MicDevice {
+                name: "USB Mic".into(),
+                fallback: false,
+                requested: Some("USB Mic".into()),
+            })
+        );
+        p.set_device("Built-in", true, Some("USB Mic"));
+        assert!(p.device().is_some_and(|d| d.fallback));
+    }
+
+    #[test]
+    fn chunk_rms_of_constant_signal() {
+        assert_eq!(chunk_rms(&[]), 0.0);
+        assert!((chunk_rms(&[0.5, -0.5, 0.5]) - 0.5).abs() < 1e-6);
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
