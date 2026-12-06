@@ -20,7 +20,7 @@ pub use config::{
     SttConfig, UiConfig, VocabularyConfig, is_english,
 };
 pub use hotkey::{ModifierKey, Trigger};
-pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode};
+pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode, scaled_rewrite_budget};
 pub use models::{
     ModelBackend, ModelDescriptor, ModelEntry, ModelRole, ModelsConfig, new_model_id,
 };

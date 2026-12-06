@@ -680,7 +680,7 @@ impl Worker {
         self.set_state(PipelineState::Rewriting);
         let ctx = RewriteCtx {
             mode,
-            budget: self.opts.rewrite_budget,
+            budget: crate::scaled_rewrite_budget(self.opts.rewrite_budget, pre, mode),
             abort: Some(self.abort.clone()),
             app: self.session.app.clone(),
         };

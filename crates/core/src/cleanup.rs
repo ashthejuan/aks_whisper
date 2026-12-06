@@ -400,11 +400,13 @@ fn fold(w: &str) -> String {
     w.to_lowercase().replace('\u{2019}', "'")
 }
 
-/// Collapse immediate repeats of [`STUTTER_WORDS`] ("the the" -> "the"), keeping the first.
+/// Collapse immediate repeats of [`STUTTER_WORDS`] ("the the" -> "the") and consecutive
+/// 2- to 8-word phrase repeats ("it looks cool in a demo it looks cool in a demo" ->
+/// "it looks cool in a demo"), keeping the first.
 fn collapse_repeats(toks: Vec<Tok>) -> Vec<Tok> {
-    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut single: Vec<Tok> = Vec::with_capacity(toks.len());
     for tok in toks {
-        let repeat = match (out.last(), &tok) {
+        let repeat = match (single.last(), &tok) {
             (Some(Tok::Word(prev)), Tok::Word(cur)) => {
                 let cur = fold(cur);
                 fold(prev) == cur && STUTTER_WORDS.contains(&cur.as_str())
@@ -412,10 +414,52 @@ fn collapse_repeats(toks: Vec<Tok>) -> Vec<Tok> {
             _ => false,
         };
         if !repeat {
-            out.push(tok);
+            single.push(tok);
+        }
+    }
+    collapse_phrase_repeats(single)
+}
+
+/// Collapse immediate 2- to 8-word phrase repeats when all tokens are words (no punctuation
+/// between them) and the phrase contains at least two distinct words.
+fn collapse_phrase_repeats(toks: Vec<Tok>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let mut skipped = false;
+        for n in (2..=8).rev() {
+            if out.len() >= n && i + n <= toks.len() && phrase_repeats(&out[out.len() - n..], &toks[i..i + n]) {
+                i += n;
+                skipped = true;
+                break;
+            }
+        }
+        if !skipped {
+            out.push(toks[i].clone());
+            i += 1;
         }
     }
     out
+}
+
+fn phrase_repeats(a: &[Tok], b: &[Tok]) -> bool {
+    let mut first: Option<String> = None;
+    let mut has_distinct = false;
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        let (Tok::Word(wa), Tok::Word(wb)) = (ta, tb) else {
+            return false;
+        };
+        let fa = fold(wa);
+        if fa != fold(wb) {
+            return false;
+        }
+        match &first {
+            None => first = Some(fa),
+            Some(f) if *f != fa => has_distinct = true,
+            _ => {}
+        }
+    }
+    has_distinct
 }
 
 /// `i`, `i'm`, `i've`, `i'll`, `i'd` -> capital I.
@@ -1282,5 +1326,30 @@ mod prepass_tests {
     fn replacements_longest_first() {
         let r = [rep("a", "1"), rep("a b", "2")];
         assert_eq!(apply_replacements("a b a", &r), "2 1");
+    }
+
+    #[test]
+    fn phrase_repeats_collapse_but_not_across_punctuation() {
+        let opts = PrepassOptions::default();
+        assert_eq!(
+            prepass("i just had i just had a crazy idea", &opts),
+            "I just had a crazy idea"
+        );
+        assert_eq!(
+            prepass("it actually it actually sits and it understands it understands us", &opts),
+            "It actually sits and it understands us"
+        );
+        assert_eq!(
+            prepass("sure it looks cool in a demo it looks cool in a demo but", &opts),
+            "Sure it looks cool in a demo but"
+        );
+        assert_eq!(
+            prepass("very very good", &opts),
+            "Very very good"
+        );
+        assert_eq!(
+            prepass("go now, go now", &opts),
+            "Go now, go now"
+        );
     }
 }

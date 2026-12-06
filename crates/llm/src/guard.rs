@@ -85,14 +85,19 @@ const CORRECTION_PHRASES: [&[&str]; 5] = [
 const MAX_DROPPED_OPENING: usize = 2;
 
 /// Input words that don't count for `input_recall`: fillers, articles, self-correction cues.
-const RECALL_SKIP: [&str; 28] = [
+const RECALL_SKIP: [&str; 33] = [
     "so",
     "ok",
+    "okay",
     "like",
     "basically",
     "um",
     "uh",
     "yeah",
+    "sure",
+    "right",
+    "honestly",
+    "anyway",
     "you",
     "know",
     "i",
@@ -693,8 +698,14 @@ fn check_correction(input: &str, output: &str, _: RewriteMode) -> Result<(), Str
             if win != pw.as_slice() {
                 continue;
             }
-            if p == 0 || (phrase == ["i", "mean"] && iw[p - 1] == "what") {
-                continue; // sentence-initial filler or idiomatic "what I mean"
+            if p == 0
+                || (phrase == ["i", "mean"]
+                    && matches!(
+                        iw[p - 1].as_str(),
+                        "what" | "and" | "but" | "so" | "yeah" | "ok" | "okay" | "well"
+                    ))
+            {
+                continue; // sentence-initial filler, idiomatic "what I mean", or discourse filler
             }
             let corrected = iw[p + pw.len()..]
                 .iter()
@@ -1559,5 +1570,26 @@ mod tests {
         );
         let all = check_all("What I mean is we should wait", "We should wait.", C);
         assert!(!all.iter().any(|r| r == "correction_ignored"), "{all:?}");
+    }
+
+    #[test]
+    fn discourse_filler_i_mean_is_not_a_correction() {
+        let input = "I think the biggest problem with this approach is that you know the so we're \
+            trying to solve a problem that maybe doesn't actually exist in the first place and \
+            I mean yeah I mean sure it looks cool in a demo but like when you like actually use \
+            it every day I don't know it just doesn't feel particularly useful";
+        let output = "I think the biggest problem with this approach is that we're trying to \
+            solve a problem that maybe doesn't exist in the first place. It looks cool in a demo, \
+            but when you actually use it every day, it just doesn't feel particularly useful.";
+        assert_eq!(check(input, output, C), Ok(()));
+        // Even without a preceding conjunction, dropping a concession filler like "sure" is fine.
+        assert_eq!(
+            check(
+                "It works, I mean sure it looks cool in a demo.",
+                "It works. It looks cool in a demo.",
+                C
+            ),
+            Ok(())
+        );
     }
 }

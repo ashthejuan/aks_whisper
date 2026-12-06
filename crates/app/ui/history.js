@@ -71,6 +71,7 @@
       el("span", { className: "h-time", text: when.format(new Date(entry.at_ms)) }),
       entry.app ? el("span", { className: "h-app", text: entry.app }) : null,
       chip(MODE_LABEL[entry.mode] || entry.mode),
+      entry.rewrite === "fallback" ? chip("Unrewritten", "is-needed") : null,
       entry.inserted ? null : chip("Not inserted", "is-needed"),
     ]);
 

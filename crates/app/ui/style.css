@@ -891,6 +891,10 @@ progress::-moz-progress-bar {
 
 /* ---------- history window ---------- */
 
+.page-history .page-head {
+  margin-bottom: 16px;
+}
+
 .history-list {
   margin: 0;
   padding: 0;
@@ -899,6 +903,10 @@ progress::-moz-progress-bar {
 
 .h-row {
   padding: 16px 0;
+}
+
+.h-row:first-child {
+  padding-top: 0;
 }
 
 .h-row + .h-row {
