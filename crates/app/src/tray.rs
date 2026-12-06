@@ -1,8 +1,9 @@
 //! Menu-bar (macOS) / system-tray (Windows) icon and menu.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
-use aks_core::RewriteMode;
+use aks_core::{PipelineState, RewriteMode, TextSink};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
@@ -10,16 +11,56 @@ use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
+use crate::mic::{DeviceRow, MicChoice};
+use crate::sink::AppSink;
 use crate::status::Glyph;
-use crate::{llm, window};
+use crate::{llm, settings, window};
 
 const ID_COPY: &str = "copy-last";
 const ID_SETTINGS: &str = "settings";
+const ID_HISTORY: &str = "history";
+const ID_RECENT_PREFIX: &str = "recent:";
+const ID_MIC_DEFAULT: &str = "mic:default";
+const ID_MIC_PREFIX: &str = "mic:dev:";
+/// Characters of a transcript shown in a Recent row.
+const RECENT_LABEL_CHARS: usize = 40;
+/// Wait for the tray menu to close before pasting.
+const MENU_CLOSE_WAIT: Duration = Duration::from_millis(150);
 const ID_PERMISSIONS: &str = "permissions";
 const ID_QUIT: &str = "quit";
 const ID_MODE_RAW: &str = "mode-raw";
 const ID_MODE_CLEAN: &str = "mode-clean";
 const ID_MODE_STRUCTURED: &str = "mode-structured";
+
+/// Label for a Recent row: the first 40 characters on one line, with an ellipsis if cut.
+pub fn recent_label(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= RECENT_LABEL_CHARS {
+        return flat;
+    }
+    let cut: String = flat.chars().take(RECENT_LABEL_CHARS).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The history entry id a menu id re-pastes.
+fn recent_id(menu_id: &str) -> Option<&str> {
+    menu_id.strip_prefix(ID_RECENT_PREFIX)
+}
+
+fn mic_menu_id(choice: &MicChoice) -> String {
+    match choice {
+        MicChoice::Default => ID_MIC_DEFAULT.to_string(),
+        MicChoice::Named(n) => format!("{ID_MIC_PREFIX}{n}"),
+    }
+}
+
+fn mic_choice_for_id(id: &str) -> Option<MicChoice> {
+    if id == ID_MIC_DEFAULT {
+        return Some(MicChoice::Default);
+    }
+    id.strip_prefix(ID_MIC_PREFIX)
+        .map(|n| MicChoice::Named(n.to_string()))
+}
 
 /// The rewrite mode a menu id selects.
 fn mode_for_id(id: &str) -> Option<RewriteMode> {
@@ -99,7 +140,11 @@ pub struct Tray {
     icon: TrayIcon,
     status_item: MenuItem<Wry>,
     copy_item: MenuItem<Wry>,
+    recent_menu: Submenu<Wry>,
+    mic_menu: Submenu<Wry>,
     shown: Mutex<Option<Shown>>,
+    shown_recent: Mutex<Option<Vec<(String, String)>>>,
+    shown_mics: Mutex<Option<Vec<DeviceRow>>>,
 }
 
 impl Tray {
@@ -114,10 +159,26 @@ impl Tray {
         let modes = ModeMenu::build(app, mode)?;
         let [(_, raw), (_, clean), (_, structured)] = &modes.items;
         let mode_menu = Submenu::with_items(app, "Rewrite mode", true, &[raw, clean, structured])?;
+        let recent_menu = Submenu::with_id(app, "recent", "Recent", true)?;
+        recent_menu.append(&empty_recent_item(app)?)?;
+        let history = MenuItem::with_id(app, ID_HISTORY, "History…", true, None::<&str>)?;
+        let mic_menu = Submenu::with_id(app, "microphone", "Microphone", true)?;
+        mic_menu.append(&CheckMenuItem::with_id(
+            app,
+            ID_MIC_DEFAULT,
+            "System default",
+            true,
+            true,
+            None::<&str>,
+        )?)?;
         let menu = Menu::new(app)?;
         menu.append(&status_item)?;
         menu.append(&copy_item)?;
+        menu.append(&recent_menu)?;
+        menu.append(&history)?;
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
         menu.append(&mode_menu)?;
+        menu.append(&mic_menu)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         menu.append(&settings)?;
         if cfg!(target_os = "macos") {
@@ -139,7 +200,11 @@ impl Tray {
             icon,
             status_item,
             copy_item,
+            recent_menu,
+            mic_menu,
             shown: Mutex::new(None),
+            shown_recent: Mutex::new(None),
+            shown_mics: Mutex::new(None),
         };
         Ok((tray, modes))
     }
@@ -172,6 +237,203 @@ impl Tray {
             let _ = self.copy_item.set_enabled(has_text);
         }
         *shown = Some(next);
+    }
+}
+
+fn empty_recent_item(app: &AppHandle) -> tauri::Result<MenuItem<Wry>> {
+    MenuItem::with_id(
+        app,
+        "recent-empty",
+        "No dictations yet",
+        false,
+        None::<&str>,
+    )
+}
+
+/// Replace the items of `menu` on the main thread with those `build` makes.
+fn rebuild_submenu<F>(app: &AppHandle, menu: &Submenu<Wry>, name: &'static str, build: F)
+where
+    F: FnOnce(&AppHandle) -> tauri::Result<Vec<Box<dyn tauri::menu::IsMenuItem<Wry>>>>
+        + Send
+        + 'static,
+{
+    let menu = menu.clone();
+    let handle = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        let result = (|| -> tauri::Result<()> {
+            let items = build(&handle)?;
+            for old in menu.items()? {
+                menu.remove(&old)?;
+            }
+            for item in &items {
+                menu.append(item.as_ref())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            tracing::warn!("tray {name} menu update failed: {e}");
+        }
+    });
+    if let Err(e) = queued {
+        tracing::warn!("tray {name} menu update not queued: {e}");
+    }
+}
+
+impl Tray {
+    /// Forget what the submenus show so the next sync rebuilds them (a click may have
+    /// toggled a check item natively).
+    pub fn invalidate_menus(&self) {
+        *lock(&self.shown_recent) = None;
+        *lock(&self.shown_mics) = None;
+    }
+
+    /// Show the newest dictations `(id, label)` in the Recent submenu; no-op when unchanged.
+    pub fn sync_recent(&self, app: &AppHandle, items: Vec<(String, String)>) {
+        {
+            let mut shown = lock(&self.shown_recent);
+            if shown.as_ref() == Some(&items) {
+                return;
+            }
+            *shown = Some(items.clone());
+        }
+        rebuild_submenu(app, &self.recent_menu, "recent", move |app| {
+            if items.is_empty() {
+                return Ok(vec![Box::new(empty_recent_item(app)?) as Box<_>]);
+            }
+            items
+                .iter()
+                .map(|(id, label)| {
+                    MenuItem::with_id(
+                        app,
+                        format!("{ID_RECENT_PREFIX}{id}"),
+                        label,
+                        true,
+                        None::<&str>,
+                    )
+                    .map(|i| Box::new(i) as Box<dyn tauri::menu::IsMenuItem<Wry>>)
+                })
+                .collect()
+        });
+    }
+
+    /// Show the microphone choices; no-op when unchanged.
+    pub fn sync_mics(&self, app: &AppHandle, rows: Vec<DeviceRow>) {
+        {
+            let mut shown = lock(&self.shown_mics);
+            if shown.as_ref() == Some(&rows) {
+                return;
+            }
+            *shown = Some(rows.clone());
+        }
+        rebuild_submenu(app, &self.mic_menu, "microphone", move |app| {
+            rows.iter()
+                .map(|r| {
+                    CheckMenuItem::with_id(
+                        app,
+                        mic_menu_id(&r.choice),
+                        &r.label,
+                        true,
+                        r.checked,
+                        None::<&str>,
+                    )
+                    .map(|i| Box::new(i) as Box<dyn tauri::menu::IsMenuItem<Wry>>)
+                })
+                .collect()
+        });
+    }
+}
+
+/// Switch the microphone off the main thread (it saves the config and rebuilds the mic).
+fn select_mic(app: &AppHandle, choice: MicChoice) {
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("aks-mic-switch".into())
+        .spawn(move || {
+            let device = match choice {
+                MicChoice::Default => None,
+                MicChoice::Named(n) => Some(n),
+            };
+            let result = app::update_config(&app, |c| c.audio.device = device);
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Err(e) = result {
+                    tracing::warn!("microphone switch failed: {e}");
+                    let _ = state
+                        .ui
+                        .send(UiMsg::Notice(format!("Could not switch microphone: {e}")));
+                }
+                // The clicked item flipped itself: redraw from the saved config.
+                let _ = state.ui.send(UiMsg::RebuildMenus);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the microphone switch: {e}");
+    }
+}
+
+/// Paste history entry `id` into the app in front, or copy it when pasting cannot reach
+/// another app (our own window is in front, the pipeline is busy, insertion fails).
+fn repaste(app: &AppHandle, id: &str) {
+    let app = app.clone();
+    let id = id.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("aks-repaste".into())
+        .spawn(move || {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            let notice = |m: String| {
+                let _ = state.ui.send(UiMsg::Notice(m));
+            };
+            let Some(text) = state
+                .history
+                .with(|h| h.get(&id).map(|e| e.text.clone()))
+                .flatten()
+            else {
+                notice("That dictation is no longer in the history".into());
+                return;
+            };
+            if state.pipeline.state() != PipelineState::Idle {
+                notice("Busy — try again in a moment".into());
+                return;
+            }
+            std::thread::sleep(MENU_CLOSE_WAIT);
+            let copy_notice = format!("Copied — paste with {}", paste_hint());
+            if aks_platform::frontmost_is_self() || state.pipeline.state() != PipelineState::Idle {
+                copy_to_clipboard(&app, &state, text, &copy_notice);
+                return;
+            }
+            let cfg = lock(&state.config).clone();
+            let mut sink = AppSink::new(settings::insert_options(&cfg));
+            match sink.insert(&text) {
+                Ok(()) => tracing::info!(chars = text.chars().count(), "re-pasted from history"),
+                Err(e) => {
+                    tracing::warn!("re-paste failed: {e:#}");
+                    copy_to_clipboard(&app, &state, text, &copy_notice);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the re-paste: {e}");
+    }
+}
+
+fn paste_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "\u{2318}V"
+    } else {
+        "Ctrl+V"
+    }
+}
+
+fn copy_to_clipboard(app: &AppHandle, state: &AppState, text: String, ok_notice: &str) {
+    match app.clipboard().write_text(text) {
+        Ok(()) => {
+            let _ = state.ui.send(UiMsg::Notice(ok_notice.to_string()));
+        }
+        Err(e) => {
+            tracing::warn!("clipboard write failed: {e}");
+            let _ = state.ui.send(UiMsg::Notice(format!("Could not copy: {e}")));
+        }
     }
 }
 
@@ -223,8 +485,17 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         select_mode(app, mode);
         return;
     }
+    if let Some(id) = recent_id(event.id().as_ref()) {
+        repaste(app, id);
+        return;
+    }
+    if let Some(choice) = mic_choice_for_id(event.id().as_ref()) {
+        select_mic(app, choice);
+        return;
+    }
     match event.id().as_ref() {
         ID_COPY => copy_last(app),
+        ID_HISTORY => window::open_history_async(app),
         ID_SETTINGS => window::open_settings_async(app),
         ID_PERMISSIONS => window::open_onboarding_async(app),
         ID_QUIT => {
@@ -238,6 +509,34 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_labels() {
+        assert_eq!(recent_label("hello world"), "hello world");
+        assert_eq!(
+            recent_label("  line one\n\nline   two\t"),
+            "line one line two"
+        );
+        let long = "word ".repeat(20);
+        let l = recent_label(&long);
+        assert!(l.ends_with('…') && l.chars().count() <= RECENT_LABEL_CHARS + 1);
+        let exact = "a".repeat(RECENT_LABEL_CHARS);
+        assert_eq!(recent_label(&exact), exact);
+        assert_eq!(recent_label(&format!("{exact}b")), format!("{exact}…"));
+        // Multi-byte characters are cut on character boundaries.
+        assert!(recent_label(&"é".repeat(100)).starts_with("éé"));
+        assert_eq!(recent_label(""), "");
+    }
+
+    #[test]
+    fn menu_id_round_trips() {
+        for c in [MicChoice::Default, MicChoice::Named("USB Mic: 2".into())] {
+            assert_eq!(mic_choice_for_id(&mic_menu_id(&c)), Some(c));
+        }
+        assert_eq!(mic_choice_for_id(ID_QUIT), None);
+        assert_eq!(recent_id("recent:abc-1"), Some("abc-1"));
+        assert_eq!(recent_id(ID_COPY), None);
+    }
 
     #[test]
     fn mode_ids() {

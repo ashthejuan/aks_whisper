@@ -98,7 +98,6 @@ pub fn open_history(app: &AppHandle) -> tauri::Result<()> {
 }
 
 /// Like [`open_settings_async`] for the history window.
-#[allow(dead_code)] // used by the tray (T5)
 pub fn open_history_async(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

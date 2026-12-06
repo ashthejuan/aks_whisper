@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use aks_audio::{MicConfig, VadConfig};
+use aks_audio::{MicConfig, MicProbe, VadConfig};
 use aks_core::config::REWRITE_BUDGET_MS_RANGE;
 use aks_core::{Config, ModelBackend, ModelEntry, ModelRole, PipelineOptions};
 use aks_platform::{InsertMethod as SinkMethod, InsertOptions};
@@ -271,7 +271,7 @@ pub fn vad_config(cfg: &Config) -> VadConfig {
 }
 
 /// Microphone options from the config.
-pub fn mic_config(cfg: &Config) -> MicConfig {
+pub fn mic_config(cfg: &Config, probe: &MicProbe) -> MicConfig {
     MicConfig {
         device: cfg
             .audio
@@ -281,6 +281,7 @@ pub fn mic_config(cfg: &Config) -> MicConfig {
             .cloned(),
         preroll_ms: cfg.audio.preroll_ms,
         keep_open: cfg.audio.keep_mic_open,
+        probe: Some(probe.clone()),
     }
 }
 
@@ -678,7 +679,7 @@ mod tests {
         let i = insert_options(&c);
         assert_eq!(i.method, SinkMethod::Type);
         assert_eq!(i.restore_delay, Duration::from_millis(220));
-        let m = mic_config(&c);
+        let m = mic_config(&c, &MicProbe::new());
         assert!(m.device.is_none(), "blank device name means system default");
         assert_eq!(m.preroll_ms, 300);
     }
