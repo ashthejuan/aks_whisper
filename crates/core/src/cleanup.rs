@@ -428,7 +428,10 @@ fn collapse_phrase_repeats(toks: Vec<Tok>) -> Vec<Tok> {
     while i < toks.len() {
         let mut skipped = false;
         for n in (2..=8).rev() {
-            if out.len() >= n && i + n <= toks.len() && phrase_repeats(&out[out.len() - n..], &toks[i..i + n]) {
+            if out.len() >= n
+                && i + n <= toks.len()
+                && phrase_repeats(&out[out.len() - n..], &toks[i..i + n])
+            {
                 i += n;
                 skipped = true;
                 break;
@@ -1336,20 +1339,20 @@ mod prepass_tests {
             "I just had a crazy idea"
         );
         assert_eq!(
-            prepass("it actually it actually sits and it understands it understands us", &opts),
+            prepass(
+                "it actually it actually sits and it understands it understands us",
+                &opts
+            ),
             "It actually sits and it understands us"
         );
         assert_eq!(
-            prepass("sure it looks cool in a demo it looks cool in a demo but", &opts),
+            prepass(
+                "sure it looks cool in a demo it looks cool in a demo but",
+                &opts
+            ),
             "Sure it looks cool in a demo but"
         );
-        assert_eq!(
-            prepass("very very good", &opts),
-            "Very very good"
-        );
-        assert_eq!(
-            prepass("go now, go now", &opts),
-            "Go now, go now"
-        );
+        assert_eq!(prepass("very very good", &opts), "Very very good");
+        assert_eq!(prepass("go now, go now", &opts), "Go now, go now");
     }
 }

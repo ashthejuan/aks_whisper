@@ -1684,15 +1684,19 @@ mod tests {
         f.h.send(Command::SetLlm(Some(Arc::clone(&e))));
         f.h.start();
         f.wait_state(PipelineState::Recording);
-        assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
+        // Cancel + wait for Idle so the worker has finished handle_start (prewarm runs
+        // right after set_state(Recording)).
         f.h.cancel();
         f.wait_state(PipelineState::Idle);
+        assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
         // Raw: no prewarm.
         let mut o = opts(0);
         o.rewrite_mode = RewriteMode::Raw;
         f.h.send(Command::SetOptions(o));
         f.h.start();
         f.wait_state(PipelineState::Recording);
+        f.h.cancel();
+        f.wait_state(PipelineState::Idle);
         assert_eq!(c.prewarms.load(Ordering::SeqCst), 1);
         f.h.shutdown();
     }

@@ -191,7 +191,10 @@ mod tests {
     fn scaled_budget_keeps_short_text_at_base_and_scales_long_text() {
         let base = Duration::from_secs(2);
         // Short text stays at base.
-        assert_eq!(scaled_rewrite_budget(base, "hello world", RewriteMode::Clean), base);
+        assert_eq!(
+            scaled_rewrite_budget(base, "hello world", RewriteMode::Clean),
+            base
+        );
         // 522-char Structured dictation (~223 est tokens) gets ~4.8 s instead of 2 s.
         let med = "a".repeat(522);
         let med_budget = scaled_rewrite_budget(base, &med, RewriteMode::Structured);
