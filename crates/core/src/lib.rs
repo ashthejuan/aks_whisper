@@ -1,17 +1,22 @@
 //! Shared types and traits for aks_whisper.
 
+pub mod apps;
 pub mod cleanup;
 pub mod config;
 pub mod endpoint;
+pub mod fsutil;
 pub mod hotkey;
 pub mod llm;
 pub mod models;
 pub mod pipeline;
+pub mod vocabulary;
 
-pub use cleanup::{PrepassOptions, Replacement, clean_transcript, prepass};
+pub use apps::{DEFAULT_APP_RULES, app_matches};
+pub use cleanup::{PrepassOptions, Replacement, apply_replacements, clean_transcript, prepass};
 pub use config::{
-    AudioConfig, Config, HotkeyConfig, HotkeyMode, InsertMethod, InsertionConfig, PipelineConfig,
-    RewriteConfig, SttConfig, UiConfig, is_english,
+    AppRule, AppStylesConfig, AudioConfig, Config, HistoryConfig, HotkeyConfig, HotkeyMode,
+    InsertMethod, InsertionConfig, OverlayConfig, OverlayPosition, PipelineConfig, RewriteConfig,
+    SttConfig, UiConfig, VocabularyConfig, is_english,
 };
 pub use hotkey::{ModifierKey, Trigger};
 pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode};
@@ -22,6 +27,7 @@ pub use pipeline::{
     Command, EngineLoader, Pipeline, PipelineEvent, PipelineHandle, PipelineOptions, PipelineState,
     RewriteResult,
 };
+pub use vocabulary::{VOCAB_PROMPT_MAX_CHARS, VocabPrompt, build_prompt};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
