@@ -14,6 +14,7 @@ mod logs;
 mod mic;
 mod model;
 mod models;
+mod overlay;
 mod secrets;
 mod settings;
 mod sink;
@@ -25,7 +26,7 @@ mod window;
 use tauri::RunEvent;
 
 fn run() -> tauri::Result<()> {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be first: a second launch focuses the running instance instead of installing
         // a second set of hooks.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -33,7 +34,11 @@ fn run() -> tauri::Result<()> {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_clipboard_manager::init());
+    // Non-activating panel for the recording overlay (see `overlay.rs`).
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,

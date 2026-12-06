@@ -1,6 +1,7 @@
 //! The settings, onboarding and history windows, created on demand and reused while open.
 //!
-//! These are ordinary focusable windows; the (future) dictation overlay is not one of them.
+//! These are ordinary focusable windows; the recording overlay (`overlay.rs`) is not one of
+//! them and never goes through [`open`].
 //!
 //! Both windows accept dropped model files/folders: the native drag-drop handler stays on
 //! (Tauri's default) and [`forward_drops`] re-emits drops to the window's own page as

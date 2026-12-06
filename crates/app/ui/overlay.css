@@ -1,0 +1,168 @@
+/* Recording overlay: a small inverse-ink pill. The window is transparent and click-through;
+   only the pill is drawn. Tokens come from style.css (light/dark follow the OS). */
+
+/* A dark `color-scheme` can make WebView2 paint an opaque dark canvas behind a transparent
+   page; the pill's colours come from the prefers-color-scheme tokens, not from this. */
+html.overlay-root {
+  color-scheme: light;
+  background: transparent;
+}
+
+body.overlay-body {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  background: transparent;
+  pointer-events: none;
+}
+
+body.overlay-body.is-start {
+  justify-content: flex-start;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 14px 0 13px;
+  border-radius: 18px;
+  background: var(--ink);
+  color: var(--on-ink);
+  /* Kept within the 10 px of transparent window below the pill, so it is never cut off. */
+  box-shadow:
+    0 2px 7px rgb(0 0 0 / 18%),
+    0 1px 2px rgb(0 0 0 / 12%);
+  font: 500 12.5px/1 var(--font);
+  letter-spacing: 0.005em;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.pill.is-visible {
+  opacity: 1;
+  transform: none;
+  transition-duration: 160ms;
+}
+
+/* ---------- state mark: recording dot / spinner ---------- */
+
+.pill-mark {
+  position: relative;
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.pill-dot,
+.pill-spinner {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  transition: opacity 120ms var(--ease-out);
+}
+
+.pill-dot {
+  inset: 2px;
+  background: var(--rec);
+  animation: pill-breathe 1.6s ease-in-out infinite;
+}
+
+.pill-spinner {
+  border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  opacity: 0;
+  animation: pill-spin 700ms linear infinite;
+}
+
+.pill:not([data-state="recording"]) .pill-dot {
+  opacity: 0;
+  animation: none;
+}
+
+.pill:not([data-state="recording"]) .pill-spinner {
+  opacity: 1;
+}
+
+.pill[data-state="hidden"] .pill-spinner {
+  animation: none;
+}
+
+@keyframes pill-breathe {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@keyframes pill-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- level meter: 16 bars, newest on the right ---------- */
+
+.pill-bars {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+}
+
+.pill-bar {
+  width: 3px;
+  height: 20px;
+  border-radius: 1.5px;
+  background: currentColor;
+  transform: scaleY(var(--l, 0.2));
+  transition:
+    transform 90ms linear,
+    opacity 160ms var(--ease-out);
+}
+
+/* Not listening: bars rest flat and dim. */
+.pill:not([data-state="recording"]) .pill-bar {
+  transform: scaleY(0.2);
+  opacity: 0.35;
+}
+
+/* ---------- text ---------- */
+
+.pill-label {
+  min-width: 76px;
+}
+
+.pill-chip {
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pill-chip[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill {
+    transform: none;
+  }
+
+  .pill-dot,
+  .pill-spinner {
+    animation: none;
+  }
+
+  /* Bars still follow the voice, just without interpolation. */
+  .pill-bar {
+    transition: none;
+  }
+}

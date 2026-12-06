@@ -38,6 +38,8 @@ pub struct Changes {
     pub mode: bool,
     /// History retention, enabled or keep-audio changed (re-prune).
     pub history: bool,
+    /// The recording overlay was turned on/off or moved.
+    pub overlay: bool,
 }
 
 /// Id shown for the in-memory dev-default model (never persisted).
@@ -118,6 +120,7 @@ pub fn diff(old: &Config, new: &Config, dev_model: Option<&Path>) -> Changes {
         llm: llm_changed(old, new),
         mode: old.rewrite.mode != new.rewrite.mode,
         history: old.history != new.history,
+        overlay: old.ui.overlay != new.ui.overlay,
     }
 }
 
@@ -725,11 +728,15 @@ mod tests {
         check(&|c| c.history.max_entries = 5, hist);
         check(&|c| c.history.max_days = 0, hist);
         check(&|c| c.ui.sound_volume = 80, Changes::default());
+        let overlay = Changes {
+            overlay: true,
+            ..Changes::default()
+        };
         check(
             &|c| c.ui.overlay.position = OverlayPosition::TopCenter,
-            Changes::default(),
+            overlay,
         );
-        check(&|c| c.ui.overlay.enabled = false, Changes::default());
+        check(&|c| c.ui.overlay.enabled = false, overlay);
     }
 
     #[test]

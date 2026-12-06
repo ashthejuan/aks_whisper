@@ -30,6 +30,7 @@ use crate::history::{self, HistoryHandle, HistoryMsg};
 use crate::hotkeys::{HotkeyCtx, Hotkeys};
 use crate::llm::{self, LlmRuntime};
 use crate::mic::{FallbackTracker, LazyMic};
+use crate::overlay::{self, Overlay};
 use crate::settings::{self, Changes};
 use crate::sink::AppSink;
 use crate::sound::{self, Cue};
@@ -172,6 +173,8 @@ pub struct AppState {
     pub history: HistoryHandle,
     /// Input level and device of the microphone; shared by every rebuilt mic.
     pub mic_probe: MicProbe,
+    /// The recording pill.
+    pub overlay: Overlay,
     /// Set once [`shutdown`] has started.
     shutting_down: AtomicBool,
     last_hook_retry: Mutex<Option<Instant>>,
@@ -421,11 +424,15 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         mode_menu,
         history,
         mic_probe,
+        overlay: Overlay::default(),
         shutting_down: AtomicBool::new(false),
         last_hook_retry: Mutex::new(None),
         mic_perm: Mutex::new(Some(perms.microphone)),
         ui: ui_tx.clone(),
     });
+
+    // Created hidden now (on the main thread), so showing it at hotkey-down is instant.
+    overlay::create_at_startup(&handle, &handle.state::<AppState>());
 
     history::spawn_worker(&handle, history_rx);
     // Retention may have shrunk since the last run.
@@ -526,6 +533,9 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
     }
     if ch.history {
         state.history.send(HistoryMsg::Prune);
+    }
+    if ch.overlay {
+        overlay::on_config(app, state, cfg);
     }
     if ch.vad {
         let vad = EnergyVad::new(settings::vad_config(cfg));
@@ -803,6 +813,7 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
     if history_on && let Some((entry, speech)) = history::entry_from_event(&ev, history::now_ms()) {
         state.history.send(HistoryMsg::Record(entry, speech));
     }
+    overlay::on_event(app, state, &ev);
     match ev {
         PipelineEvent::State(new) => {
             let prev = std::mem::replace(&mut lock(&state.status).pipeline, new.clone());
@@ -829,7 +840,7 @@ fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
             }
         }
         PipelineEvent::Started { app, mode } => {
-            // Hook for the overlay (T6); the app id is not logged beyond debug.
+            // The overlay handled it above; the app id is not logged beyond debug.
             tracing::debug!(?app, ?mode, "recording started");
         }
         PipelineEvent::Transcript {
