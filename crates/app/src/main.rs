@@ -7,6 +7,7 @@
 mod app;
 mod commands;
 mod downloads;
+mod history;
 mod hotkeys;
 mod llm;
 mod logs;
@@ -61,6 +62,13 @@ fn run() -> tauri::Result<()> {
             commands::open_settings,
             commands::open_onboarding,
             commands::export_logs,
+            commands::history_list,
+            commands::history_copy,
+            commands::history_delete,
+            commands::history_clear,
+            commands::history_retranscribe,
+            commands::recent_apps,
+            commands::open_history,
         ])
         .setup(app::setup)
         .build(tauri::generate_context!())?;

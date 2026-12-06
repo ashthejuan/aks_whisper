@@ -26,6 +26,7 @@ use aks_platform::permissions::{self, PermissionState, PermissionStatus};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::downloads::Downloads;
+use crate::history::{self, HistoryHandle, HistoryMsg};
 use crate::hotkeys::{HotkeyCtx, Hotkeys};
 use crate::llm::{self, LlmRuntime};
 use crate::mic::LazyMic;
@@ -165,6 +166,8 @@ pub struct AppState {
     pub llm: LlmRuntime,
     /// The tray's rewrite-mode check items.
     pub mode_menu: ModeMenu,
+    /// Dictation history (writes go through its worker thread).
+    pub history: HistoryHandle,
     /// Set once [`shutdown`] has started.
     shutting_down: AtomicBool,
     last_hook_retry: Mutex<Option<Instant>>,
@@ -355,6 +358,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     let use_gpu = config.stt.use_gpu;
 
+    let (history, history_rx) = HistoryHandle::new();
     let (ui_tx, ui_rx) = mpsc::channel();
     if let Some(w) = warning {
         tracing::warn!("{w}");
@@ -409,11 +413,16 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         model_gen: Mutex::new(ModelGen::default()),
         llm: LlmRuntime::default(),
         mode_menu,
+        history,
         shutting_down: AtomicBool::new(false),
         last_hook_retry: Mutex::new(None),
         mic_perm: Mutex::new(Some(perms.microphone)),
         ui: ui_tx.clone(),
     });
+
+    history::spawn_worker(&handle, history_rx);
+    // Retention may have shrunk since the last run.
+    handle.state::<AppState>().history.send(HistoryMsg::Prune);
 
     let ui_handle = handle.clone();
     std::thread::Builder::new()
@@ -484,6 +493,9 @@ fn apply_changes(app: &AppHandle, state: &AppState, cfg: &Config, ch: Changes) -
         state
             .pipeline
             .send(Command::SetOptions(settings::pipeline_options(cfg)));
+    }
+    if ch.history {
+        state.history.send(HistoryMsg::Prune);
     }
     if ch.vad {
         let vad = EnergyVad::new(settings::vad_config(cfg));
@@ -692,7 +704,13 @@ fn is_busy(s: &PipelineState) -> bool {
 
 /// Apply one pipeline event to the status; play cues; manage the Escape fallback.
 fn on_pipeline_event(app: &AppHandle, state: &AppState, ev: PipelineEvent) {
-    let cues = lock(&state.config).ui.sound_cues;
+    let (cues, history_on) = {
+        let cfg = lock(&state.config);
+        (cfg.ui.sound_cues, cfg.history.enabled)
+    };
+    if history_on && let Some((entry, speech)) = history::entry_from_event(&ev, history::now_ms()) {
+        state.history.send(HistoryMsg::Record(entry, speech));
+    }
     match ev {
         PipelineEvent::State(new) => {
             let prev = std::mem::replace(&mut lock(&state.status).pipeline, new.clone());

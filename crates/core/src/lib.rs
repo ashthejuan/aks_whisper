@@ -5,6 +5,7 @@ pub mod cleanup;
 pub mod config;
 pub mod endpoint;
 pub mod fsutil;
+pub mod history;
 pub mod hotkey;
 pub mod llm;
 pub mod models;

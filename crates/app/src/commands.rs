@@ -9,14 +9,17 @@
 
 use std::time::Duration;
 
-use aks_core::{Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode};
+use aks_core::history::HistoryEntry;
+use aks_core::{Command, Config, HotkeyMode, ModelDescriptor, ModelRole, RewriteMode};
 use aks_platform::permissions::{self, Permission, PermissionState};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
 use crate::downloads::{self, DefaultView};
+use crate::history::HistoryMsg;
 use crate::llm::{self, RewriteStatusView};
 use crate::models::{self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult};
 use crate::status::StatusView;
@@ -380,6 +383,118 @@ pub async fn finish_onboarding(app: AppHandle) -> CmdResult<()> {
 #[tauri::command]
 pub async fn open_settings(app: AppHandle) -> CmdResult<()> {
     window::open_settings(&app).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn open_history(app: AppHandle) -> CmdResult<()> {
+    window::open_history(&app).map_err(|e| e.to_string())
+}
+
+/// History window payload.
+#[derive(Debug, Serialize)]
+pub struct HistoryView {
+    pub entries: Vec<HistoryEntry>,
+    pub enabled: bool,
+    pub keep_audio: bool,
+    /// Display name of the loaded speech model (what Re-transcribe would use).
+    pub current_model: Option<String>,
+}
+
+/// Longest wait for a re-transcription.
+const RETRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[tauri::command]
+pub async fn history_list(state: State<'_, AppState>) -> CmdResult<HistoryView> {
+    let (enabled, keep_audio) = {
+        let cfg = lock(&state.config);
+        (cfg.history.enabled, cfg.history.keep_audio)
+    };
+    let entries = state
+        .history
+        .with(|s| s.entries().to_vec())
+        .unwrap_or_default();
+    let current_model = lock(&state.model_gen)
+        .running
+        .as_ref()
+        .map(|r| r.name.clone());
+    Ok(HistoryView {
+        entries,
+        enabled,
+        keep_audio,
+        current_model,
+    })
+}
+
+/// Copy an entry's text to the clipboard (the text never goes through the page).
+#[tauri::command]
+pub async fn history_copy(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let text = state
+        .history
+        .with(|s| s.get(&id).map(|e| e.text.clone()))
+        .flatten()
+        .ok_or("That entry no longer exists")?;
+    app.clipboard().write_text(text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn history_delete(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.history.send(HistoryMsg::Delete(id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn history_clear(state: State<'_, AppState>) -> CmdResult<()> {
+    state.history.send(HistoryMsg::Clear);
+    Ok(())
+}
+
+/// Transcribe an entry's kept audio again with the loaded model. Never pastes.
+#[tauri::command]
+pub async fn history_retranscribe(app: AppHandle, id: String) -> CmdResult<String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let path = state
+            .history
+            .with(|s| s.get(&id).and_then(|e| s.audio_path(e)))
+            .flatten()
+            .ok_or("No audio was kept for this entry")?;
+        let wav = aks_audio::wav::read_wav(&path).map_err(|e| format!("{e:#}"))?;
+        if wav.sample_rate != aks_core::SAMPLE_RATE || wav.channels != 1 {
+            return Err("The kept audio is not 16 kHz mono".to_string());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.pipeline.send(Command::Retranscribe {
+            pcm: wav.samples.into(),
+            reply: tx,
+        });
+        match rx.recv_timeout(RETRANSCRIBE_TIMEOUT) {
+            Ok(Ok(text)) if text.trim().is_empty() => Err("No speech recognized".to_string()),
+            Ok(res) => res.map_err(|e| match e.as_str() {
+                "busy" => "Busy with a dictation; try again in a moment".to_string(),
+                _ => e,
+            }),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("Timed out".to_string()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("The speech engine is not available".to_string())
+            }
+        }
+    })
+    .await
+}
+
+/// App ids for the per-app rules' suggestions: seen in history, then named by rules.
+#[tauri::command]
+pub async fn recent_apps(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    let mut apps = state
+        .history
+        .with(|s| s.recent_apps(50))
+        .unwrap_or_default();
+    for r in &lock(&state.config).apps.rules {
+        if !apps.iter().any(|a| a == &r.app) {
+            apps.push(r.app.clone());
+        }
+    }
+    Ok(apps)
 }
 
 #[tauri::command]

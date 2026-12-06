@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>aks_whisper History</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-head">
+        <h1>History</h1>
+        <p class="lead" id="lead">Your recent dictations, newest first. They stay on this computer.</p>
+      </header>
+
+      <p class="note" id="off-note" hidden>History is turned off, so new dictations are not saved. Turn it on in Settings.</p>
+      <p class="note" id="empty" hidden>No dictations yet. Hold your hotkey and speak; they will show up here.</p>
+      <ul class="history-list" id="list"></ul>
+    </main>
+
+    <footer class="bar">
+      <div class="status">
+        <span class="status-text" id="count"></span>
+      </div>
+      <p class="msg save-msg" id="msg" role="status" aria-live="polite"></p>
+      <button type="button" id="clear">Clear history…</button>
+    </footer>
+
+    <script src="common.js"></script>
+    <script src="history.js"></script>
+  </body>
+</html>
