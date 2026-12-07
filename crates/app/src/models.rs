@@ -477,6 +477,134 @@ pub fn add(app: &AppHandle, req: AddRequest) -> Result<EntryView, String> {
         .ok_or_else(|| "the model was removed while it was being added".to_string())
 }
 
+/// Update an existing remote (`OpenAi`) entry's `remote_model` and (optionally) `has_api_key`
+/// in place. Rejects unknown ids, local entries, empty STT model names, and duplicates on the
+/// same server.
+pub fn apply_remote_edit(
+    m: &mut ModelsConfig,
+    role: ModelRole,
+    id: &str,
+    remote_model: Option<&str>,
+    has_api_key: Option<bool>,
+) -> Result<(), String> {
+    let rm = remote_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if role == ModelRole::Stt && rm.is_none() {
+        return Err(
+            "Pick a model for this endpoint (use Fetch list to see available models).".into(),
+        );
+    }
+    let list = entries_mut(m, role);
+    let idx = list
+        .iter()
+        .position(|e| e.id == id)
+        .ok_or_else(|| "That model is no longer registered.".to_string())?;
+    if list[idx].backend != ModelBackend::OpenAi {
+        return Err("Only remote server models can be edited.".into());
+    }
+    let source = list[idx].source.clone();
+    if list
+        .iter()
+        .enumerate()
+        .any(|(i, e)| i != idx && e.source == source && e.remote_model == rm)
+    {
+        return Err("Another entry already uses that model on this server.".into());
+    }
+    list[idx].remote_model = rm;
+    if let Some(has) = has_api_key {
+        list[idx].has_api_key = has;
+    }
+    Ok(())
+}
+
+/// What `update_model` received from the UI.
+#[derive(Clone)]
+pub struct UpdateRequest {
+    pub role: ModelRole,
+    pub id: String,
+    pub remote_model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: bool,
+}
+
+/// Update a registered remote endpoint's model name and/or API key; hot-swaps if active.
+/// Blocking.
+pub fn update(app: &AppHandle, req: UpdateRequest) -> Result<EntryView, String> {
+    if req.id == DEV_DEFAULT_ID {
+        return Err("The development default can't be edited.".into());
+    }
+    // Validate against the current registry before touching the keychain.
+    {
+        let st = state(app)?;
+        let mut preview = lock(&st.config).models.clone();
+        apply_remote_edit(
+            &mut preview,
+            req.role,
+            &req.id,
+            req.remote_model.as_deref(),
+            None,
+        )?;
+    }
+    let new_key = if req.clear_api_key {
+        None
+    } else {
+        match secrets::key_action(req.api_key.as_deref()) {
+            secrets::KeyAction::Set(k) => Some(k),
+            secrets::KeyAction::Keep => None,
+        }
+    };
+    let key_changed = req.clear_api_key || new_key.is_some();
+    let old_key = if key_changed {
+        secrets::get_api_key(&req.id).unwrap_or(None)
+    } else {
+        None
+    };
+    let has_api_key = if req.clear_api_key {
+        secrets::delete_api_key(&req.id)?;
+        Some(false)
+    } else if let Some(key) = &new_key {
+        secrets::set_api_key(&req.id, key)?;
+        Some(true)
+    } else {
+        None
+    };
+
+    let force = if key_changed {
+        Force::IfActive(&req.id)
+    } else {
+        Force::No
+    };
+    let saved = update_registry(app, force, |m| {
+        apply_remote_edit(
+            m,
+            req.role,
+            &req.id,
+            req.remote_model.as_deref(),
+            has_api_key,
+        )
+    });
+    if let Err(e) = saved {
+        if key_changed {
+            let _ = match &old_key {
+                Some(old) => secrets::set_api_key(&req.id, old),
+                None => secrets::delete_api_key(&req.id),
+            };
+        }
+        return Err(e);
+    }
+    tracing::info!(id = %req.id, role = ?req.role, key_changed, "model updated");
+    let v = list(app)?;
+    let list = match req.role {
+        ModelRole::Stt => v.stt,
+        ModelRole::Llm => v.llm,
+    };
+    list.into_iter()
+        .find(|e| e.entry.id == req.id && !e.dev_default)
+        .ok_or_else(|| "the model was removed while it was being updated".to_string())
+}
+
 /// Remove a model; optionally delete its downloaded file. Removing the running speech model
 /// is allowed: the app falls back to the dev default or unloads. Blocking.
 pub fn remove(
@@ -933,5 +1061,61 @@ mod tests {
         let v = serde_json::to_value(&r[0]).unwrap_or_default();
         assert_eq!(v["source"], "/a.bin");
         assert_eq!(v["registered"], true);
+    }
+
+    #[test]
+    fn apply_remote_edit_validates_and_updates() {
+        let mut m = ModelsConfig::default();
+        let mut e1 = entry("https://openrouter.ai/api/v1");
+        e1.backend = ModelBackend::OpenAi;
+        e1.remote_model = Some("anthropic/claude-haiku-5.5".into());
+        e1.has_api_key = true;
+        let id1 = register(&mut m, ModelRole::Llm, e1, true);
+
+        let mut e2 = entry("https://openrouter.ai/api/v1");
+        e2.backend = ModelBackend::OpenAi;
+        e2.remote_model = Some("openai/gpt-4o-mini".into());
+        let _id2 = register(&mut m, ModelRole::Llm, e2, false);
+
+        // Updating model name and keeping key works.
+        apply_remote_edit(
+            &mut m,
+            ModelRole::Llm,
+            &id1,
+            Some(" anthropic/claude-haiku-4.5 "),
+            None,
+        )
+        .unwrap();
+        let got = m.get(ModelRole::Llm, &id1).unwrap();
+        assert_eq!(got.remote_model.as_deref(), Some("anthropic/claude-haiku-4.5"));
+        assert!(got.has_api_key);
+
+        // Clearing key and setting LLM model to server default (blank) works.
+        apply_remote_edit(&mut m, ModelRole::Llm, &id1, Some("   "), Some(false)).unwrap();
+        let got = m.get(ModelRole::Llm, &id1).unwrap();
+        assert_eq!(got.remote_model, None);
+        assert!(!got.has_api_key);
+
+        // Duplicate (same server + same model name) is rejected.
+        assert!(
+            apply_remote_edit(&mut m, ModelRole::Llm, &id1, Some("openai/gpt-4o-mini"), None)
+                .is_err()
+        );
+
+        // Local models cannot be edited.
+        let local_id = register(&mut m, ModelRole::Llm, entry("/a.gguf"), false);
+        assert!(apply_remote_edit(&mut m, ModelRole::Llm, &local_id, Some("x"), None).is_err());
+
+        // STT requires a non-empty remote model name.
+        let mut s = entry("https://api.openai.com/v1");
+        s.backend = ModelBackend::OpenAi;
+        s.remote_model = Some("whisper-1".into());
+        let sid = register(&mut m, ModelRole::Stt, s, true);
+        assert!(apply_remote_edit(&mut m, ModelRole::Stt, &sid, Some(""), None).is_err());
+        apply_remote_edit(&mut m, ModelRole::Stt, &sid, Some("gpt-4o-mini-transcribe"), Some(true))
+            .unwrap();
+        let got = m.get(ModelRole::Stt, &sid).unwrap();
+        assert_eq!(got.remote_model.as_deref(), Some("gpt-4o-mini-transcribe"));
+        assert!(got.has_api_key);
     }
 }

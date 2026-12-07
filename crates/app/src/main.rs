@@ -55,6 +55,7 @@ fn run() -> tauri::Result<()> {
             commands::list_models,
             commands::inspect_model,
             commands::add_model,
+            commands::update_model,
             commands::remove_model,
             commands::set_active_model,
             commands::test_endpoint,

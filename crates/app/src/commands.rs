@@ -24,7 +24,9 @@ use crate::app::{self, AppState, UiMsg, lock};
 use crate::downloads::{self, DefaultView};
 use crate::history::HistoryMsg;
 use crate::llm::{self, RewriteStatusView};
-use crate::models::{self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult};
+use crate::models::{
+    self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult, UpdateRequest,
+};
 use crate::status::StatusView;
 use crate::window;
 use crate::{hotkeys, secrets, settings};
@@ -272,6 +274,26 @@ pub async fn add_model(
         activate,
     };
     blocking(move || models::add(&app, req)).await
+}
+
+/// Update a registered remote model's model name and/or API key; hot-swaps if active.
+#[tauri::command]
+pub async fn update_model(
+    app: AppHandle,
+    role: ModelRole,
+    id: String,
+    remote_model: Option<String>,
+    api_key: Option<String>,
+    clear_api_key: bool,
+) -> CmdResult<EntryView> {
+    let req = UpdateRequest {
+        role,
+        id,
+        remote_model,
+        api_key,
+        clear_api_key,
+    };
+    blocking(move || models::update(&app, req)).await
 }
 
 /// Unregister a model; with `delete_file`, also delete a downloaded file from the models

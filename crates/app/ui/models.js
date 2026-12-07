@@ -95,6 +95,8 @@
       defaults: [],
       confirmId: null,
       confirmDelete: false,
+      editId: null,
+      editDraft: null,
       pending: null, // { path }
       adding: false,
       testSeq: 0,
@@ -135,6 +137,209 @@
       refreshAll();
     }
 
+    async function saveEdit(entry) {
+      const draft = state.editDraft;
+      if (!draft || draft.saving) return;
+      const remoteModel = draft.model.trim();
+      if (role === "stt" && !remoteModel) {
+        draft.msg = "Enter or choose the model name on the server.";
+        draft.msgKind = "error";
+        renderList(`${entry.id}:edit-model`);
+        return;
+      }
+      draft.saving = true;
+      draft.msg = "";
+      draft.msgKind = "";
+      renderList(`${entry.id}:edit-save`);
+      try {
+        const key = draft.clearKey ? null : draft.key.trim() ? draft.key : null;
+        await invoke("update_model", {
+          role,
+          id: entry.id,
+          remoteModel: remoteModel || null,
+          apiKey: key,
+          clearApiKey: !!draft.clearKey,
+        });
+        state.editId = null;
+        state.editDraft = null;
+        msg("list-msg", `Updated ${entry.name}.`, "ok");
+        refreshAll();
+      } catch (err) {
+        draft.saving = false;
+        draft.msg = String(err);
+        draft.msgKind = "error";
+        renderList(`${entry.id}:edit-save`);
+      }
+    }
+
+    async function fetchEditModels(entry) {
+      const draft = state.editDraft;
+      if (!draft || draft.fetching) return;
+      draft.fetching = true;
+      draft.msg = "Fetching models…";
+      draft.msgKind = "";
+      renderList(`${entry.id}:edit-fetch`);
+      try {
+        const key = draft.clearKey ? null : draft.key.trim() ? draft.key : null;
+        const ids = await invoke("test_endpoint", {
+          url: entry.source,
+          apiKey: key,
+          entryId: draft.clearKey ? null : entry.id,
+        });
+        if (state.editId !== entry.id || !state.editDraft) return;
+        draft.fetching = false;
+        if (Array.isArray(ids) && ids.length) {
+          draft.fetched = ids;
+          draft.msg = `Loaded ${ids.length} model${ids.length === 1 ? "" : "s"}. Pick or type one above.`;
+          draft.msgKind = "ok";
+        } else {
+          draft.fetched = null;
+          draft.msg = "Connected, but the server lists no models. Type the model name above.";
+          draft.msgKind = "warn";
+        }
+        renderList(`${entry.id}:edit-model`);
+      } catch (err) {
+        if (state.editId !== entry.id || !state.editDraft) return;
+        draft.fetching = false;
+        draft.msg = String(err);
+        draft.msgKind = "error";
+        renderList(`${entry.id}:edit-fetch`);
+      }
+    }
+
+    function renderEditBox(e) {
+      const draft = state.editDraft;
+      const modelId = `${role}-edit-model-${e.id}`;
+      const listId = `${role}-edit-list-${e.id}`;
+      const keyId = `${role}-edit-key-${e.id}`;
+      const clearId = `${role}-edit-clear-${e.id}`;
+
+      const modelInput = el("input", {
+        attrs: {
+          type: "text",
+          id: modelId,
+          placeholder: role === "llm" ? "Server default" : "e.g. whisper-1",
+          autocomplete: "off",
+          "data-key": `${e.id}:edit-model`,
+        },
+      });
+      modelInput.value = draft.model;
+      if (draft.fetched && draft.fetched.length) modelInput.setAttribute("list", listId);
+      modelInput.addEventListener("input", () => (draft.model = modelInput.value));
+
+      const datalist =
+        draft.fetched && draft.fetched.length
+          ? el(
+              "datalist",
+              { attrs: { id: listId } },
+              draft.fetched.map((id) => el("option", { attrs: { value: id } })),
+            )
+          : null;
+
+      const fetchBtn = el("button", {
+        className: "quiet",
+        text: draft.fetching ? "Fetching…" : "Fetch list",
+        attrs: { type: "button", "data-key": `${e.id}:edit-fetch` },
+      });
+      fetchBtn.disabled = draft.fetching || draft.saving;
+      fetchBtn.addEventListener("click", () => fetchEditModels(e));
+
+      const keyInput = el("input", {
+        attrs: {
+          type: "password",
+          id: keyId,
+          placeholder: e.has_api_key ? "Leave blank to keep saved key" : "Optional",
+          autocomplete: "off",
+          "data-key": `${e.id}:edit-key`,
+        },
+      });
+      keyInput.value = draft.key;
+      keyInput.disabled = draft.clearKey || draft.saving;
+
+      const warnEl = el("div", { className: "msg" });
+      const syncWarn = () => {
+        const w = !draft.clearKey && draft.key.trim() && isPlainHttpRemote(e.source);
+        window.aks.setMsg(warnEl, w ? "This key will be sent unencrypted over http." : "", w ? "warn" : "");
+      };
+      syncWarn();
+      keyInput.addEventListener("input", () => {
+        draft.key = keyInput.value;
+        syncWarn();
+      });
+
+      let clearRow = null;
+      if (e.has_api_key) {
+        const clearCb = el("input", {
+          attrs: { type: "checkbox", id: clearId, "data-key": `${e.id}:edit-clear` },
+        });
+        clearCb.checked = draft.clearKey;
+        clearCb.disabled = draft.saving;
+        clearCb.addEventListener("change", () => {
+          draft.clearKey = clearCb.checked;
+          if (draft.clearKey) draft.key = "";
+          keyInput.value = draft.key;
+          keyInput.disabled = draft.clearKey || draft.saving;
+          syncWarn();
+        });
+        clearRow = el("span", { className: "check inline" }, [
+          clearCb,
+          el("label", { text: "Remove saved key", attrs: { for: clearId } }),
+        ]);
+      }
+
+      const msgEl = el("div", { className: "msg" });
+      window.aks.setMsg(msgEl, draft.msg, draft.msgKind);
+
+      const saveBtn = el("button", {
+        text: draft.saving ? "Saving…" : "Save",
+        attrs: { type: "button", "data-key": `${e.id}:edit-save` },
+      });
+      saveBtn.disabled = draft.saving;
+      saveBtn.addEventListener("click", () => saveEdit(e));
+
+      const cancelBtn = el("button", {
+        className: "quiet",
+        text: "Cancel",
+        attrs: { type: "button", "data-key": `${e.id}:edit-cancel` },
+      });
+      cancelBtn.disabled = draft.saving;
+      cancelBtn.addEventListener("click", () => {
+        state.editId = null;
+        state.editDraft = null;
+        renderList(`${e.id}:edit`);
+      });
+
+      const box = el(
+        "div",
+        { className: "model-edit", attrs: { role: "group", "aria-label": `Edit ${e.name}` } },
+        [
+          el("div", { className: "model-edit-field" }, [
+            el("label", { text: cfg.modelLabel, attrs: { for: modelId } }),
+            el("div", { className: "row" }, [modelInput, fetchBtn]),
+            datalist,
+          ]),
+          el("div", { className: "model-edit-field" }, [
+            el("label", { text: "API key", attrs: { for: keyId } }),
+            keyInput,
+            clearRow,
+            warnEl,
+          ]),
+          msgEl,
+          el("div", { className: "row" }, [saveBtn, cancelBtn]),
+        ],
+      );
+      box.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          cancelBtn.click();
+        } else if (ev.key === "Enter" && ev.target.tagName === "INPUT" && ev.target.type !== "checkbox") {
+          ev.preventDefault();
+          saveBtn.click();
+        }
+      });
+      return box;
+    }
+
     function renderRow(e) {
       const li = el("li", { className: "model-row" + (e.exists ? "" : " is-missing") });
       const radioId = `${role}-radio-${e.id}`;
@@ -173,7 +378,9 @@
       li.append(radio, main);
 
       if (!e.dev_default) {
-        if (state.confirmId === e.id) {
+        if (state.editId === e.id && state.editDraft) {
+          li.append(renderEditBox(e));
+        } else if (state.confirmId === e.id) {
           const del = el("input", { attrs: { type: "checkbox", id: `${role}-del-${e.id}`, "data-key": `${e.id}:del` } });
           del.checked = state.confirmDelete;
           del.addEventListener("change", () => (state.confirmDelete = del.checked));
@@ -196,17 +403,44 @@
           ]);
           li.append(box);
         } else {
+          const actions = [];
+          if (e.backend === "open_ai") {
+            const edit = el("button", {
+              className: "quiet",
+              text: "Edit",
+              attrs: { type: "button", "aria-label": `Edit ${e.name}`, "data-key": `${e.id}:edit` },
+            });
+            edit.addEventListener("click", () => {
+              state.confirmId = null;
+              state.editId = e.id;
+              state.editDraft = {
+                model: e.remote_model || "",
+                key: "",
+                clearKey: false,
+                fetched: null,
+                msg: "",
+                msgKind: "",
+                saving: false,
+                fetching: false,
+              };
+              renderList(`${e.id}:edit-model`);
+            });
+            actions.push(edit);
+          }
           const rm = el("button", {
             className: "quiet",
             text: "Remove",
             attrs: { type: "button", "aria-label": `Remove ${e.name}`, "data-key": `${e.id}:rm` },
           });
           rm.addEventListener("click", () => {
+            state.editId = null;
+            state.editDraft = null;
             state.confirmId = e.id;
             state.confirmDelete = false;
             renderList(`${e.id}:yes`);
           });
-          li.append(rm);
+          actions.push(rm);
+          li.append(el("div", { className: "model-actions" }, actions));
         }
       }
       return li;
@@ -567,6 +801,10 @@
       state.entries = entries;
       state.defaults = defaults;
       if (state.confirmId && !entries.some((e) => e.id === state.confirmId)) state.confirmId = null;
+      if (state.editId && !entries.some((e) => e.id === state.editId)) {
+        state.editId = null;
+        state.editDraft = null;
+      }
       renderList();
       renderDownloads();
       renderStatus();
