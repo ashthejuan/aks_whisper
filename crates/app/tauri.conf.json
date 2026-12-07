@@ -33,7 +33,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_MINISIGN_PUBLIC_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM5RUM0RDAxQzJGMjU2MTIKUldRU1Z2TENBVTNzT1FlZE5DakNYb0FIVEIxblkyNk9xa2haL2RlWmtCTFNSMVpmbmcxVDkvWC8K",
       "endpoints": [
         "https://aks-whisper.akshitdg-7564.workers.dev/api/update/{{target}}/{{arch}}/{{current_version}}",
         "https://github.com/ashthejuan/aks_whisper/releases/latest/download/latest.json"
