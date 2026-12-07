@@ -37,3 +37,6 @@ backgrounds/
 # Website + Worker (deployed locally with wrangler, kept out of git)
 website/
 __pycache__/
+
+# Website style guide (local only)
+context/website-style-guide.md
