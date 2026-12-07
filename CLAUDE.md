@@ -28,7 +28,7 @@ When you implement a phase or a major feature, update the matching `context/phas
 - `cargo run -p aks-app --features coreml` (or `metal`): run the desktop tray app (no Node build step; the UI is static files in `crates/app/ui`). `AKS_CONFIG=<file>` overrides the config path (default: OS app-data dir `config.toml`); `RUST_LOG` sets the log level.
 - App data: logs go to `~/Library/Logs/aks_whisper` (macOS) or `<data_local_dir>/logs`, daily rotation, 7 kept, override with `AKS_LOG_DIR`; dictation history is `<data dir>/history/history.json` (+ `audio/` if keep-audio is on), override with `AKS_HISTORY_DIR`. Settings has an "Export logs" button.
 - `scripts/macos-dev-signing.sh create` once, then `scripts/macos-dev-signing.sh run --features metal`: sign dev builds with a stable self-signed identity so macOS permissions survive rebuilds.
-- `python3 crates/app/scripts/gen_icons.py`: regenerate app and tray icons.
+- `python3 crates/app/scripts/gen_icons.py`: regenerate app and tray icons from the logo mark (stdlib only). `python3 crates/app/scripts/gen_brand_extras.py` (needs Pillow): DMG background, NSIS art, and website favicons/OG/backgrounds into the gitignored `website/public/`. Brand sources: `assets/brand/` (logo SVG, EB Garamond).
 - GPU features (on `cli`/`aks-app`/`aks-stt`, none by default): `metal` (`coreml` implies `metal`) on macOS; `vulkan` on Windows, which needs the Vulkan SDK to build. CPU is the fallback.
 
 ## Architecture (big picture)

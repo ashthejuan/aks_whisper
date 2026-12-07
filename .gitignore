@@ -30,3 +30,10 @@ crates/app/binaries/
 
 # Local debug recordings
 ui-bug-vid.mp4
+
+# User-supplied website backgrounds (originals; optimized copies live in website/)
+backgrounds/
+
+# Website + Worker (deployed locally with wrangler, kept out of git)
+website/
+__pycache__/
