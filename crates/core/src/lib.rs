@@ -17,7 +17,7 @@ pub use cleanup::{PrepassOptions, Replacement, apply_replacements, clean_transcr
 pub use config::{
     AppRule, AppStylesConfig, AudioConfig, Config, HistoryConfig, HotkeyConfig, HotkeyMode,
     InsertMethod, InsertionConfig, OverlayConfig, OverlayPosition, PipelineConfig, RewriteConfig,
-    SttConfig, UiConfig, VocabularyConfig, is_english,
+    SttConfig, UiConfig, UpdatesConfig, VocabularyConfig, is_english,
 };
 pub use hotkey::{ModifierKey, Trigger};
 pub use llm::{Fallback, LlmEngine, RewriteCtx, RewriteMode, scaled_rewrite_budget};

@@ -7,6 +7,8 @@
 //! (Tauri's default) and [`forward_drops`] re-emits drops to the window's own page as
 //! `model-drag` / `model-drop` events (see the app command contract).
 
+use std::sync::Mutex;
+
 use serde::Serialize;
 use tauri::{
     AppHandle, DragDropEvent, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow,
@@ -42,6 +44,43 @@ pub struct DropPayload {
 pub const SETTINGS: &str = "settings";
 pub const ONBOARDING: &str = "onboarding";
 pub const HISTORY: &str = "history";
+
+/// Anchor of the "About & updates" chapter in the settings page.
+pub const ABOUT_ANCHOR: &str = "about-chapter";
+/// Event telling an open settings page to scroll to an anchor.
+const SCROLL_EVENT: &str = "settings-scroll";
+/// Anchor a freshly created settings page should scroll to; taken once by the page.
+static PENDING_ANCHOR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Take the anchor stored for a new settings page (see [`open_settings_at`]).
+pub fn take_pending_anchor() -> Option<String> {
+    PENDING_ANCHOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Open (or focus) the settings window and scroll it to `anchor` (an element id). A page that
+/// is not open yet picks the anchor up once loaded; an open one gets an event.
+pub fn open_settings_at(app: &AppHandle, anchor: &str) -> tauri::Result<()> {
+    if app.get_webview_window(SETTINGS).is_some() {
+        let r = open_settings(app);
+        let _ = app.emit_to(SETTINGS, SCROLL_EVENT, anchor);
+        return r;
+    }
+    *PENDING_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(anchor.to_string());
+    open_settings(app)
+}
+
+/// Like [`open_settings_at`] without blocking the caller (see [`open_settings_async`]).
+pub fn open_settings_at_async(app: &AppHandle, anchor: &'static str) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = open_settings_at(&app, anchor) {
+            tracing::error!("cannot open settings: {e}");
+        }
+    });
+}
 
 /// Open (or focus) the settings window.
 pub fn open_settings(app: &AppHandle) -> tauri::Result<()> {

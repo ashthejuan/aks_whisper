@@ -1068,3 +1068,31 @@ input[type="range"]:focus-visible {
 .field.is-off .segmented {
   color: var(--ink-3);
 }
+
+/* About & updates */
+.about-name {
+  margin: 0 0 12px;
+}
+
+.notes {
+  margin-top: 12px;
+}
+
+.notes-body {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+}
+
+button.link,
+button.link:active:not(:disabled) {
+  height: auto;
+  padding: 0;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  text-decoration: underline;
+  transform: none;
+  cursor: pointer;
+}

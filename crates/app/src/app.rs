@@ -36,6 +36,7 @@ use crate::sink::AppSink;
 use crate::sound::{self, Cue};
 use crate::status::{InsertProblem, LastTranscript, ModelStatus, Status, StatusView};
 use crate::tray::{ModeMenu, Tray};
+use crate::updater::{self, Updater};
 use crate::{model, models, window};
 
 /// How long a notice (errors, "no speech") stays in the status line.
@@ -65,6 +66,8 @@ pub enum UiMsg {
     Devices(Vec<String>),
     /// Rebuild the tray's Recent and Microphone submenus (a click may have toggled a check).
     RebuildMenus,
+    /// Show (`Some(label)`) or hide (`None`) the tray's "Update App" item.
+    UpdateMenu(Option<String>),
 }
 
 /// Sender side of the UI channel (cheap to clone, usable from any thread).
@@ -177,6 +180,8 @@ pub struct AppState {
     pub mic_probe: MicProbe,
     /// The recording pill.
     pub overlay: Overlay,
+    /// Update checks and installs, shared by the tray and Settings.
+    pub updater: Updater,
     /// Set once [`shutdown`] has started.
     shutting_down: AtomicBool,
     last_hook_retry: Mutex<Option<Instant>>,
@@ -427,6 +432,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         history,
         mic_probe,
         overlay: Overlay::default(),
+        updater: Updater::new(updater::initial_state(&handle)),
         shutting_down: AtomicBool::new(false),
         last_hook_retry: Mutex::new(None),
         mic_perm: Mutex::new(Some(perms.microphone)),
@@ -455,6 +461,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     {
         tracing::warn!("cannot start the rewrite engine: {e}; dictation pastes unrewritten text");
     }
+    updater::spawn_auto_check(&handle);
     // Migrated entries lack size/details; fill them in without blocking startup.
     models::redetect_in_background(&handle);
 
@@ -634,6 +641,12 @@ pub fn shutdown(app: &AppHandle) {
     state.llm.shutdown();
 }
 
+/// Whether [`shutdown`] has started (the app can no longer dictate).
+pub fn is_shutting_down(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .is_some_and(|s| s.shutting_down.load(Ordering::SeqCst))
+}
+
 /// Quit from the tray: shut down off the main thread with bounded waits, then exit.
 pub fn quit(app: &AppHandle) {
     let app = app.clone();
@@ -732,6 +745,7 @@ fn run_ui_updater(app: &AppHandle, rx: &Receiver<UiMsg>, tray: &Tray, tx: &UiSen
             UiMsg::Refresh => {}
             UiMsg::Devices(d) => menus.devices = d,
             UiMsg::RebuildMenus => tray.invalidate_menus(),
+            UiMsg::UpdateMenu(label) => tray.set_update_item(label.as_deref()),
         }
         sync_menus(app, &state, tray, &mut menus);
         let (view, glyph) = {

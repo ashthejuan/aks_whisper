@@ -32,6 +32,8 @@ pub struct Config {
     pub apps: AppStylesConfig,
     /// Local dictation history.
     pub history: HistoryConfig,
+    /// In-app update checks.
+    pub updates: UpdatesConfig,
 }
 
 /// Speech-to-text settings.
@@ -251,6 +253,21 @@ impl Default for HistoryConfig {
             max_days: 30,
             keep_audio: false,
         }
+    }
+}
+
+/// In-app update settings (`[updates]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Check for a new version shortly after launch and every few hours (release builds).
+    /// Checking never installs anything by itself.
+    pub auto_check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { auto_check: true }
     }
 }
 
@@ -597,6 +614,21 @@ mod tests {
         if let Some(v) = prev {
             unsafe { std::env::set_var(key, v) };
         }
+    }
+
+    #[test]
+    fn updates_config_round_trips_and_defaults_for_old_files() {
+        assert!(UpdatesConfig::default().auto_check);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.toml");
+        std::fs::write(&p, "[stt]\nlanguage = \"en\"\n").unwrap();
+        assert!(Config::load(&p).unwrap().updates.auto_check);
+        let mut cfg = Config::default();
+        cfg.updates.auto_check = false;
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("[updates]"));
+        let back: Config = toml::from_str(&text).unwrap();
+        assert!(!back.updates.auto_check);
     }
 
     #[test]

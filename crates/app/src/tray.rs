@@ -18,6 +18,7 @@ use crate::{llm, settings, window};
 
 const ID_COPY: &str = "copy-last";
 const ID_SETTINGS: &str = "settings";
+const ID_UPDATE: &str = "update-app";
 const ID_HISTORY: &str = "history";
 const ID_RECENT_PREFIX: &str = "recent:";
 const ID_MIC_DEFAULT: &str = "mic:default";
@@ -138,6 +139,9 @@ impl ModeMenu {
 /// The tray icon plus the handles needed to update it.
 pub struct Tray {
     icon: TrayIcon,
+    menu: Menu<Wry>,
+    update_item: MenuItem<Wry>,
+    update_shown: Mutex<bool>,
     status_item: MenuItem<Wry>,
     copy_item: MenuItem<Wry>,
     recent_menu: Submenu<Wry>,
@@ -155,6 +159,7 @@ impl Tray {
         let copy_item =
             MenuItem::with_id(app, ID_COPY, "Copy last transcript", false, None::<&str>)?;
         let settings = MenuItem::with_id(app, ID_SETTINGS, "Settings…", true, None::<&str>)?;
+        let update_item = MenuItem::with_id(app, ID_UPDATE, "Update App", true, None::<&str>)?;
         let quit = MenuItem::with_id(app, ID_QUIT, "Quit aks_whisper", true, None::<&str>)?;
         let modes = ModeMenu::build(app, mode)?;
         let [(_, raw), (_, clean), (_, structured)] = &modes.items;
@@ -198,6 +203,9 @@ impl Tray {
             .build(app)?;
         let tray = Tray {
             icon,
+            menu,
+            update_item,
+            update_shown: Mutex::new(false),
             status_item,
             copy_item,
             recent_menu,
@@ -207,6 +215,35 @@ impl Tray {
             shown_mics: Mutex::new(None),
         };
         Ok((tray, modes))
+    }
+
+    /// Show the "Update App (vX.Y.Z)…" item right above "Settings…" (`Some(label)`) or remove
+    /// it (`None`).
+    pub fn set_update_item(&self, label: Option<&str>) {
+        let mut shown = lock(&self.update_shown);
+        let result = match label {
+            Some(text) => {
+                let _ = self.update_item.set_text(text);
+                if *shown {
+                    Ok(())
+                } else {
+                    self.menu_position(ID_SETTINGS)
+                        .map_or(Ok(()), |at| self.menu.insert(&self.update_item, at))
+                        .map(|()| *shown = true)
+                }
+            }
+            None if *shown => self.menu.remove(&self.update_item).map(|()| *shown = false),
+            None => Ok(()),
+        };
+        if let Err(e) = result {
+            tracing::warn!("tray update item failed: {e}");
+        }
+    }
+
+    /// Index of the top-level menu item with `id`.
+    fn menu_position(&self, id: &str) -> Option<usize> {
+        let items = self.menu.items().ok()?;
+        items.iter().position(|i| i.id().as_ref() == id)
     }
 
     /// Show `line` in the menu/tooltip, switch the icon to `glyph`, and enable "Copy last
@@ -497,6 +534,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         ID_COPY => copy_last(app),
         ID_HISTORY => window::open_history_async(app),
         ID_SETTINGS => window::open_settings_async(app),
+        ID_UPDATE => window::open_settings_at_async(app, window::ABOUT_ANCHOR),
         ID_PERMISSIONS => window::open_onboarding_async(app),
         ID_QUIT => {
             tracing::info!("quit from tray");
