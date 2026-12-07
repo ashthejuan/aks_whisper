@@ -1,5 +1,6 @@
-/* Recording overlay: a small inverse-ink pill. The window is transparent and click-through;
-   only the pill is drawn. Tokens come from style.css (light/dark follow the OS). */
+/* Recording overlay: a small pill matching the OS appearance (light in light mode, dark in
+   dark mode). The window is transparent and click-through; only the pill is drawn. Tokens
+   come from style.css (light/dark follow the OS). */
 
 /* A dark `color-scheme` can make WebView2 paint an opaque dark canvas behind a transparent
    page; the pill's colours come from the prefers-color-scheme tokens, not from this. */
@@ -29,8 +30,9 @@ body.overlay-body.is-start {
   height: 36px;
   padding: 0 14px 0 13px;
   border-radius: 18px;
-  background: var(--ink);
-  color: var(--on-ink);
+  background: var(--canvas);
+  color: var(--ink);
+  border: 1px solid var(--border);
   /* Kept within the 10 px of transparent window below the pill, so it is never cut off. */
   box-shadow:
     0 2px 7px rgb(0 0 0 / 18%),

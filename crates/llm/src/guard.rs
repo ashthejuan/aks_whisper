@@ -81,6 +81,20 @@ const CORRECTION_PHRASES: [&[&str]; 5] = [
     &["or", "rather"],
 ];
 
+/// Hedges and function words skipped when locating the old/new value around a correction cue.
+const CORRECTION_FILLERS: [&str; 31] = [
+    "think", "guess", "believe", "maybe", "probably", "pretty", "lets", "let", "make", "it", "its",
+    "that", "thats", "this", "to", "from", "is", "was", "were", "be", "been", "have", "had", "did",
+    "do", "in", "on", "at", "of", "for", "with",
+];
+
+/// Words before a correction cue to search for the superseded ("old") value.
+const CORRECTION_BEFORE_WINDOW: usize = 5;
+/// Words after a correction cue to search for the replacement ("new") value.
+const CORRECTION_AFTER_WINDOW: usize = 12;
+/// Another correction cue within this many words supersedes the earlier one.
+const CORRECTION_CHAIN_WINDOW: usize = 8;
+
 /// `dropped_opening`: this many leading content words may vanish before it fires.
 const MAX_DROPPED_OPENING: usize = 2;
 
@@ -350,9 +364,10 @@ const RULES: [Rule; 15] = [
 ///   words with no correction cue among them: a leading clause such as "new instructions:"
 ///   was cut. (Two-word cuts like "I was thinking …" -> "…" pass.)
 /// - `correction_ignored`: the input has a mid-sentence correction ("no wait", "scratch that",
-///   "I mean", "actually make that", "or rather") and the output lacks the first content word
-///   after it (the corrected value) or, except for the ambiguous "I mean", still contains the
-///   phrase.
+///   "I mean", "actually make that", "or rather") and the output kept the superseded word from
+///   just before the cue while dropping the replacement value after it. Keeping the cue phrase
+///   itself is allowed (falling back to raw text keeps it too), and chained cues only check the
+///   final correction.
 /// - `new_content`: Clean only, more lines than the input's sentences + 6.
 /// - `input_recall`: under 45 % of the input's content words (fillers, articles and
 ///   correction cues excluded; number words match digits) survive. Catches obeyed
@@ -692,6 +707,10 @@ fn check_correction(input: &str, output: &str, _: RewriteMode) -> Result<(), Str
             known(w, &vocab)
         }
     };
+    let is_skip = |w: &str| RECALL_SKIP.contains(&w) || CORRECTION_FILLERS.contains(&w);
+
+    // Collect every mid-sentence correction cue span (start..end) in input order.
+    let mut cues: Vec<(usize, usize)> = Vec::new();
     for phrase in CORRECTION_PHRASES {
         let pw: Vec<String> = phrase.iter().map(|w| (*w).to_string()).collect();
         for (p, win) in iw.windows(pw.len()).enumerate() {
@@ -707,15 +726,45 @@ fn check_correction(input: &str, output: &str, _: RewriteMode) -> Result<(), Str
             {
                 continue; // sentence-initial filler, idiomatic "what I mean", or discourse filler
             }
-            let corrected = iw[p + pw.len()..]
-                .iter()
-                .find(|w| !RECALL_SKIP.contains(&w.as_str()) && !pw.contains(w));
-            // "I mean" is often just a discourse marker; only a lost value counts for it.
-            let kept_phrase = phrase != ["i", "mean"] && contains_phrase(&ow, &pw);
-            let lost_value = corrected.is_some_and(|w| !value_kept(w));
-            if kept_phrase || lost_value {
-                return Err("correction_ignored".into());
-            }
+            cues.push((p, p + pw.len()));
+        }
+    }
+    cues.sort_unstable();
+
+    for (idx, &(start, end)) in cues.iter().enumerate() {
+        let next_start = cues.get(idx + 1).map(|&(s, _)| s);
+        if next_start.is_some_and(|ns| ns.saturating_sub(end) <= CORRECTION_CHAIN_WINDOW) {
+            continue; // superseded by a follow-up correction cue in the same chain
+        }
+
+        let before = &iw[start.saturating_sub(CORRECTION_BEFORE_WINDOW)..start];
+        let after_end = next_start
+            .unwrap_or(iw.len())
+            .min(end + CORRECTION_AFTER_WINDOW);
+        let after = &iw[end..after_end];
+        let before_set: HashSet<&str> = before.iter().map(String::as_str).collect();
+        let after_set: HashSet<&str> = after.iter().map(String::as_str).collect();
+
+        // Pick the replacement target: prefer a newly introduced number in the post-cue window,
+        // otherwise the first non-filler word after the cue that wasn't already before it.
+        let new_val = after
+            .iter()
+            .find(|w| (is_digits(w) || is_number_word(w)) && !before_set.contains(w.as_str()))
+            .or_else(|| {
+                after
+                    .iter()
+                    .find(|w| !is_skip(w) && !before_set.contains(w.as_str()))
+            });
+        // Pick the closest superseded word before the cue (not repeated after it).
+        let old_val = before
+            .iter()
+            .rev()
+            .find(|w| !is_skip(w) && !after_set.contains(w.as_str()));
+
+        let lost_new = new_val.is_some_and(|w| !value_kept(w));
+        let kept_old = old_val.is_some_and(|w| value_kept(w));
+        if lost_new && kept_old {
+            return Err("correction_ignored".into());
         }
     }
     Ok(())
@@ -1219,10 +1268,6 @@ mod tests {
                 "Send the report to Mike by end of day.",
             ),
             (
-                "Let's meet Tuesday, no wait, Wednesday",
-                "Let's meet Tuesday, no wait, Wednesday.",
-            ),
-            (
                 "Let's meet on Tuesday, no wait, Wednesday",
                 "Let's meet on Tuesday.",
             ),
@@ -1234,6 +1279,15 @@ mod tests {
                 "{o}: {all:?}"
             );
         }
+        // Keeping the correction phrase verbatim is allowed (falling back to raw text keeps it too).
+        assert_eq!(
+            check(
+                "Let's meet Tuesday, no wait, Wednesday",
+                "Let's meet Tuesday, no wait, Wednesday.",
+                C
+            ),
+            Ok(())
+        );
         // Sentence-initial "I mean" is not a correction; a kept mid-sentence one is fine.
         assert_eq!(
             check("I mean the numbers look good", "The numbers look good.", C),
@@ -1587,6 +1641,60 @@ mod tests {
             check(
                 "It works, I mean sure it looks cool in a demo.",
                 "It works. It looks cool in a demo.",
+                C
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn hedged_numeric_correction_passes_when_applied_and_rejects_when_ignored() {
+        let input = "So basically I was trying to fix the api yesterday and I thought the issue \
+            was with postgres sql but no actually wait it might be redis because we're getting \
+            these weird timeout errors whenever multiple requests come in simultaneously and I \
+            already increased the connection pool from 20 to 50. Oh no wait I think yeah no I \
+            increased it from to 40 I think anyway the point is we need to check the logs profile \
+            the queries and maybe move some operations to background workers using bullmq but \
+            yeah let's not randomly change things again please";
+        let good = "I was trying to fix the API yesterday and thought the issue was with \
+            PostgreSQL, but it might be Redis because we're getting weird timeout errors whenever \
+            multiple requests come in simultaneously. I already increased the connection pool from \
+            20 to 40. Anyway, the point is we need to check the logs, profile the queries, and \
+            maybe move some operations to background workers using BullMQ. Let's not randomly \
+            change things again, please.";
+        assert_eq!(check(input, good, C), Ok(()));
+
+        // Silently keeping 50 and dropping 40 must still be caught.
+        let bad = good.replace("from 20 to 40.", "from 20 to 50.");
+        let all = check_all(input, &bad, C);
+        assert!(all.iter().any(|r| r == "correction_ignored"), "{all:?}");
+    }
+
+    #[test]
+    fn chained_paraphrased_and_aborted_corrections_pass() {
+        // Chained correction: 40 is superseded by 60.
+        assert_eq!(
+            check(
+                "Set the pool to 20, no wait, 40, actually make that 60.",
+                "Set the pool to 60.",
+                C
+            ),
+            Ok(())
+        );
+        // Paraphrased correction: old value ("cancel") was dropped, so rephrasing "postpone" passes.
+        assert_eq!(
+            check(
+                "We should cancel the launch, no wait, postpone the launch.",
+                "We should delay the launch.",
+                C
+            ),
+            Ok(())
+        );
+        // Aborted correction: speaker confirms the original value.
+        assert_eq!(
+            check(
+                "I increased the pool to 50, no wait, yeah 50 is right.",
+                "I increased the pool to 50.",
                 C
             ),
             Ok(())
