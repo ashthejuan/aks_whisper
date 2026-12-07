@@ -213,7 +213,9 @@ pub fn max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
 /// light reasoning when an endpoint cannot disable it; [`crate::guard::check`] still
 /// rejects rambling output.
 pub fn remote_max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
-    max_tokens_for(text, mode).saturating_mul(2).clamp(512, 4096)
+    max_tokens_for(text, mode)
+        .saturating_mul(2)
+        .clamp(512, 4096)
 }
 
 /// Output tokens a rewrite of `text` is expected to need (the output is about as long as the

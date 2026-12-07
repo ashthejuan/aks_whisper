@@ -41,6 +41,10 @@ tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 # Start at login (macOS LaunchAgent, Windows Run key). The 3.x line targets tauri 3 (alpha).
 tauri-plugin-autostart = "2.7.0"
+# In-app updates: signed bundles from the update manifest, then a relaunch.
+tauri-plugin-updater = "2"
+# Opens the website / releases links in the default browser.
+tauri-plugin-opener = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

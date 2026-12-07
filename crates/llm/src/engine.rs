@@ -729,7 +729,10 @@ mod tests {
         let (url, seen) = serve(|req| {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             if v.get("reasoning_effort").is_some() {
-                Reply::json(400, r#"{"error":"unsupported parameter: reasoning_effort"}"#)
+                Reply::json(
+                    400,
+                    r#"{"error":"unsupported parameter: reasoning_effort"}"#,
+                )
             } else {
                 Reply::json(200, &reply("Hello there.", "stop"))
             }

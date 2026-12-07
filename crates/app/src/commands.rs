@@ -19,6 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::app::{self, AppState, UiMsg, lock};
 use crate::downloads::{self, DefaultView};
@@ -28,6 +29,7 @@ use crate::models::{
     self, AddRequest, EntryView, ModelsView, RemoveResult, ScanResult, UpdateRequest,
 };
 use crate::status::StatusView;
+use crate::updater::{self, UpdateState};
 use crate::window;
 use crate::{hotkeys, secrets, settings};
 
@@ -550,6 +552,79 @@ pub async fn open_onboarding(app: AppHandle) -> CmdResult<()> {
     window::open_onboarding(&app).map_err(|e| e.to_string())
 }
 
+/// The running app's version (the workspace crate version).
+#[tauri::command]
+pub async fn app_version(app: AppHandle) -> CmdResult<String> {
+    Ok(app.package_info().version.to_string())
+}
+
+/// Current update state (also pushed as the `update://state` event).
+#[tauri::command]
+pub async fn update_status(app: AppHandle) -> CmdResult<UpdateState> {
+    Ok(updater::status(&app))
+}
+
+/// Check for a newer version now ("Check for updates"). Resolves with the resulting state.
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle) -> CmdResult<UpdateState> {
+    Ok(updater::check(&app, true).await)
+}
+
+/// Download and install the available update, then relaunch. Refuses during a dictation.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> CmdResult<()> {
+    updater::install(&app).await
+}
+
+/// Links the About chapter may open: `(host, path prefix)` over https, no userinfo or port.
+const ALLOWED_LINKS: [(&str, &str); 2] = [
+    ("aks-whisper.akshitdg-7564.workers.dev", "/"),
+    ("github.com", "/ashthejuan/aks_whisper/releases"),
+];
+
+/// Whether `url` is https on an allowed host, under the allowed path (whole segments only),
+/// with no userinfo and no explicit port.
+fn link_allowed(url: &str) -> bool {
+    let Ok(u) = tauri::Url::parse(url) else {
+        return false;
+    };
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port().is_some()
+    {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    ALLOWED_LINKS.iter().any(|(h, prefix)| {
+        host == *h
+            && (*prefix == "/"
+                || u.path() == *prefix
+                || u.path()
+                    .strip_prefix(prefix)
+                    .is_some_and(|r| r.starts_with('/')))
+    })
+}
+
+/// Open an allow-listed link in the default browser.
+#[tauri::command]
+pub async fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
+    if !link_allowed(&url) {
+        return Err("That link is not allowed".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// The anchor a freshly opened settings page should scroll to, once.
+#[tauri::command]
+pub async fn take_settings_anchor() -> CmdResult<Option<String>> {
+    Ok(window::take_pending_anchor())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +668,46 @@ mod tests {
             Ok(Permission::InputMonitoring)
         );
         assert!(parse_permission("camera").is_err());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::link_allowed;
+
+    #[test]
+    fn allowed_links() {
+        assert!(link_allowed(
+            "https://aks-whisper.akshitdg-7564.workers.dev"
+        ));
+        assert!(link_allowed(
+            "https://aks-whisper.akshitdg-7564.workers.dev/docs?x=1"
+        ));
+        assert!(link_allowed(
+            "https://github.com/ashthejuan/aks_whisper/releases"
+        ));
+        assert!(link_allowed(
+            "https://github.com/ashthejuan/aks_whisper/releases/tag/v1.2.3"
+        ));
+    }
+
+    #[test]
+    fn rejected_links() {
+        for url in [
+            "https://github.com/ashthejuan/aks_whisper/releases.evil.com",
+            "https://github.com/ashthejuan/aks_whisper/releases-x",
+            "https://github.com/ashthejuan/aks_whisper",
+            "https://aks-whisper.akshitdg-7564.workers.dev@evil.com/",
+            "https://user:pw@aks-whisper.akshitdg-7564.workers.dev/",
+            "https://evil.com/?https://aks-whisper.akshitdg-7564.workers.dev",
+            "http://aks-whisper.akshitdg-7564.workers.dev/",
+            "http://github.com/ashthejuan/aks_whisper/releases",
+            "https://aks-whisper.akshitdg-7564.workers.dev:8443/",
+            "https://aks-whisper.akshitdg-7564.workers.dev.evil.com",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(!link_allowed(url), "{url}");
+        }
     }
 }

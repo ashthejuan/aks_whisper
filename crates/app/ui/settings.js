@@ -37,6 +37,7 @@
     historyDays: $("history-days"),
     historyAudio: $("history-audio"),
     autostart: $("autostart"),
+    autoCheck: $("auto-check"),
     rwBudget: $("rewrite-budget"),
     rwKeep: $("rewrite-keep"),
     rwGpu: $("rewrite-gpu"),
@@ -280,6 +281,7 @@
     els.historyMax.value = h.max_entries != null ? h.max_entries : 100;
     els.historyDays.value = h.max_days != null ? h.max_days : 30;
     els.historyAudio.checked = !!h.keep_audio;
+    els.autoCheck.checked = !cfg.updates || cfg.updates.auto_check !== false;
     syncDependents();
     const rw = cfg.rewrite || {};
     setRadio("rewrite-mode", rw.mode || "clean");
@@ -349,6 +351,7 @@
         : saved.history?.max_days ?? 30,
       keep_audio: els.historyAudio.checked,
     });
+    cfg.updates = Object.assign({}, cfg.updates, { auto_check: els.autoCheck.checked });
     // ctx_size and any other unknown rewrite fields are kept from `saved`.
     cfg.rewrite = Object.assign({}, cfg.rewrite, {
       mode: radio("rewrite-mode") || "raw",
@@ -900,6 +903,7 @@
     window.addEventListener("focus", startRewritePolling);
     startRewritePolling();
     window.aksModels.init().catch(() => {});
+    window.aksAbout.init().catch(() => {});
     updateSave();
   }
 

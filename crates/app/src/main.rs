@@ -22,6 +22,7 @@ mod sink;
 mod sound;
 mod status;
 mod tray;
+mod updater;
 mod window;
 
 use tauri::RunEvent;
@@ -36,7 +37,9 @@ fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(autostart::plugin());
+        .plugin(autostart::plugin())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init());
     // Non-activating panel for the recording overlay (see `overlay.rs`).
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
@@ -81,6 +84,12 @@ fn run() -> tauri::Result<()> {
             commands::default_app_rules,
             commands::get_autostart,
             commands::set_autostart,
+            commands::app_version,
+            commands::update_status,
+            commands::check_for_update,
+            commands::install_update,
+            commands::open_external,
+            commands::take_settings_anchor,
         ])
         .setup(app::setup)
         .build(tauri::generate_context!())?;

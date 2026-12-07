@@ -287,6 +287,33 @@
           <p class="hint">Saves recent log files for bug reports. Settings and transcripts are not included.</p>
         </div>
       </section>
+
+      <section class="chapter" aria-labelledby="h-about" id="about-chapter">
+        <h2 id="h-about">About &amp; updates</h2>
+        <p class="about-name"><strong>aks_whisper</strong> <span id="about-version">…</span></p>
+        <div class="field">
+          <p class="msg" id="update-status" role="status" aria-live="polite"></p>
+          <progress id="update-progress" max="100" hidden aria-label="Update download progress"></progress>
+          <div class="row">
+            <button type="button" id="update-check">Check for updates</button>
+            <button type="button" class="primary" id="update-install" hidden>Update App</button>
+          </div>
+          <details id="update-notes" class="notes" hidden>
+            <summary>Release notes</summary>
+            <p class="notes-body" id="update-notes-body"></p>
+          </details>
+        </div>
+        <div class="field check">
+          <input type="checkbox" id="auto-check" aria-describedby="auto-check-hint" />
+          <label for="auto-check">Check for updates automatically</label>
+          <p class="hint" id="auto-check-hint">Looks for a new version shortly after launch and every few hours. It only checks; you decide when to install. Applies with Save.</p>
+        </div>
+        <p class="hint">
+          <button type="button" class="link" data-href="https://aks-whisper.akshitdg-7564.workers.dev">Website</button>
+          &middot;
+          <button type="button" class="link" data-href="https://github.com/ashthejuan/aks_whisper/releases">Releases on GitHub</button>
+        </p>
+      </section>
     </form>
 
     <footer class="bar">
@@ -375,6 +402,7 @@
 
     <script src="common.js"></script>
     <script src="models.js"></script>
+    <script src="about.js"></script>
     <script src="settings.js"></script>
   </body>
 </html>

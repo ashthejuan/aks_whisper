@@ -157,6 +157,8 @@ pub struct HotkeyCtx {
     /// Set while the settings window records a new shortcut, so pressing the current
     /// trigger there does not start a dictation.
     suspended: AtomicBool,
+    /// Set while an update installs: no new dictation may start.
+    blocked: AtomicBool,
 }
 
 impl HotkeyCtx {
@@ -166,7 +168,13 @@ impl HotkeyCtx {
             mapper: Mutex::new(HookMapper::new(mode)),
             ui,
             suspended: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
         })
+    }
+
+    /// Block (or allow again) new dictations; Escape still cancels.
+    pub fn set_blocked(&self, on: bool) {
+        self.blocked.store(on, Ordering::SeqCst);
     }
 
     pub fn set_suspended(&self, on: bool) {
@@ -194,7 +202,9 @@ impl HotkeyCtx {
 
     fn dispatch(&self, action: Option<Action>, idle: bool) {
         let Some(action) = action else { return };
-        if action != Action::Cancel && self.suspended.load(Ordering::SeqCst) {
+        if action != Action::Cancel
+            && (self.suspended.load(Ordering::SeqCst) || self.blocked.load(Ordering::SeqCst))
+        {
             return;
         }
         if starts_recording(action, idle) && aks_platform::permissions::secure_input_enabled() {

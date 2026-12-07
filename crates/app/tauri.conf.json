@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "aks_whisper",
-  "version": "0.1.0",
   "identifier": "dev.aks.whisper",
   "build": {
     "frontendDist": "ui"
@@ -30,6 +29,18 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "entitlements.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_MINISIGN_PUBLIC_KEY",
+      "endpoints": [
+        "https://aks-whisper.akshitdg-7564.workers.dev/api/update/{{target}}/{{arch}}/{{current_version}}",
+        "https://github.com/ashthejuan/aks_whisper/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }
