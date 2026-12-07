@@ -196,9 +196,9 @@ pub fn build_messages(text: &str, mode: RewriteMode, model_hint: Option<&str>) -
     msgs
 }
 
-/// Output-token cap for rewriting `text`: about 1.5 × the input's estimated tokens
-/// (chars / 3.5) + 32, clamped to [64, 2048]; ×1.3 in Structured mode (list markers and line
-/// breaks cost tokens).
+/// Output-token cap for rewriting `text` on a local sidecar: about 1.5 × the input's
+/// estimated tokens (chars / 3.5) + 32, clamped to [64, 2048]; ×1.3 in Structured mode
+/// (list markers and line breaks cost tokens).
 pub fn max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
     let est = text.chars().count() as f64 / 3.5;
     let mut n = 1.5 * est + 32.0;
@@ -206,6 +206,14 @@ pub fn max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
         n *= 1.3;
     }
     n.clamp(64.0, 2048.0) as u32
+}
+
+/// Output-token cap for remote OpenAI-compatible endpoints: 2 × [`max_tokens_for`],
+/// clamped to [512, 4096]. Remote models need extra headroom for structured formatting or
+/// light reasoning when an endpoint cannot disable it; [`crate::guard::check`] still
+/// rejects rambling output.
+pub fn remote_max_tokens_for(text: &str, mode: RewriteMode) -> u32 {
+    max_tokens_for(text, mode).saturating_mul(2).clamp(512, 4096)
 }
 
 /// Output tokens a rewrite of `text` is expected to need (the output is about as long as the
@@ -384,5 +392,17 @@ mod tests {
         let huge = "a".repeat(100_000);
         assert_eq!(max_tokens_for(&huge, RewriteMode::Clean), 2048);
         assert_eq!(max_tokens_for(&huge, RewriteMode::Structured), 2048);
+    }
+
+    #[test]
+    fn remote_max_tokens_bounds() {
+        assert_eq!(remote_max_tokens_for("", RewriteMode::Clean), 512);
+        assert_eq!(remote_max_tokens_for("short", RewriteMode::Clean), 512);
+        let long = "a".repeat(909);
+        assert_eq!(remote_max_tokens_for(&long, RewriteMode::Clean), 842);
+        assert_eq!(remote_max_tokens_for(&long, RewriteMode::Structured), 1096);
+        let huge = "a".repeat(100_000);
+        assert_eq!(remote_max_tokens_for(&huge, RewriteMode::Clean), 4096);
+        assert_eq!(remote_max_tokens_for(&huge, RewriteMode::Structured), 4096);
     }
 }

@@ -11,6 +11,7 @@
 //! 80 tok/s) plus a fixed 80 ms overhead. Under the default 2 s budget that means
 //! dictations longer than roughly 450-550 characters (about 40 s of speech) get the pre-pass only.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,9 @@ pub struct RewriteEngine {
     tokens_per_sec: Mutex<f64>,
     /// Client for the sidecar's current endpoint (port and key change per launch).
     sidecar_client: Mutex<Option<(SidecarEndpoint, OpenAiLlmClient)>>,
+    /// Whether to send OpenAI-standard `"reasoning_effort": "none"` on remote requests;
+    /// cleared automatically if the endpoint rejects it with HTTP 400/422.
+    remote_reasoning_effort: AtomicBool,
 }
 
 /// One rewrite with the model's sanitized output kept, for evals: `output` is `None` when no
@@ -103,6 +107,7 @@ impl RewriteEngine {
             },
             tokens_per_sec: Mutex::new(INITIAL_TOKENS_PER_SEC),
             sidecar_client: Mutex::new(None),
+            remote_reasoning_effort: AtomicBool::new(true),
         }
     }
 
@@ -131,20 +136,36 @@ impl RewriteEngine {
         prepass(text, &self.prepass)
     }
 
-    /// The chat request for `text` (sent as is); sidecar requests also disable thinking.
+    /// Output-token cap for `text` in `mode` on this backend.
+    fn max_tokens(&self, text: &str, mode: RewriteMode) -> u32 {
+        match self.backend {
+            LlmBackend::Sidecar(_) => prompt::max_tokens_for(text, mode),
+            LlmBackend::Remote(_) => prompt::remote_max_tokens_for(text, mode),
+        }
+    }
+
+    /// The chat request for `text` (sent as is); disables thinking on sidecar requests and
+    /// sets OpenAI-standard `reasoning_effort: "none"` on remote requests (until rejected).
     pub fn request(&self, text: &str, mode: RewriteMode, timeout: Duration) -> ChatRequest {
         let mut req = ChatRequest {
             messages: prompt::build_messages(text, mode, self.model_hint.as_deref()),
             temperature: Some(self.temperature),
-            max_tokens: Some(prompt::max_tokens_for(text, mode)),
+            max_tokens: Some(self.max_tokens(text, mode)),
             timeout: Some(timeout),
             ..Default::default()
         };
-        if matches!(self.backend, LlmBackend::Sidecar(_)) {
-            req.extra.insert(
-                "chat_template_kwargs".into(),
-                json!({ "enable_thinking": false }),
-            );
+        match self.backend {
+            LlmBackend::Sidecar(_) => {
+                req.extra.insert(
+                    "chat_template_kwargs".into(),
+                    json!({ "enable_thinking": false }),
+                );
+            }
+            LlmBackend::Remote(_) => {
+                if self.remote_reasoning_effort.load(Ordering::Relaxed) {
+                    req.extra.insert("reasoning_effort".into(), json!("none"));
+                }
+            }
         }
         req
     }
@@ -169,16 +190,27 @@ impl RewriteEngine {
                 result: Ok(text.to_string()),
             };
         }
-        let (output, result) = match self.send(&sent, ctx, deadline) {
+        let (reply, output, result) = match self.send(&sent, ctx, deadline) {
             Ok(r) => {
                 let out = guard::sanitize(&sent, &r.content);
                 let res = accept_sanitized(&sent, &r, &out, ctx.mode);
-                (Some(out), res)
+                (Some(r), Some(out), res)
             }
-            Err(e) => (None, Err(e)),
+            Err(e) => (None, None, Err(e)),
         };
         if let Err(f) = &result {
-            tracing::info!("rewrite fell back: {f}");
+            if let Some(r) = &reply {
+                tracing::info!(
+                    max_tokens = self.max_tokens(&sent, ctx.mode),
+                    prompt_tokens = r.usage.map(|u| u.prompt_tokens),
+                    completion_tokens = r.usage.map(|u| u.completion_tokens),
+                    output_chars = output.as_ref().map(|o| o.chars().count()),
+                    finish_reason = r.finish_reason.as_deref(),
+                    "rewrite fell back: {f}"
+                );
+            } else {
+                tracing::info!("rewrite fell back: {f}");
+            }
             if let Some(out) = &output {
                 tracing::debug!("rejected rewrite: input {sent:?} output {out:?}");
             }
@@ -204,7 +236,21 @@ impl RewriteEngine {
         let reply = match &self.backend {
             LlmBackend::Remote(c) => {
                 let timeout = self.time_for(text, ctx.mode, deadline)?;
-                c.chat(&self.request(text, ctx.mode, timeout), abort)
+                let req = self.request(text, ctx.mode, timeout);
+                let sent_reasoning = req.extra.contains_key("reasoning_effort");
+                match c.chat(&req, abort) {
+                    Err(LlmError::Http {
+                        status: 400 | 422, ..
+                    }) if sent_reasoning => {
+                        tracing::info!(
+                            "remote endpoint rejected reasoning_effort; retrying without it"
+                        );
+                        self.remote_reasoning_effort.store(false, Ordering::Relaxed);
+                        let retry_timeout = deadline.remaining_for_request()?;
+                        c.chat(&self.request(text, ctx.mode, retry_timeout), abort)
+                    }
+                    other => other,
+                }
             }
             LlmBackend::Sidecar(s) => {
                 let _ = self.time_for(text, ctx.mode, deadline)?;
@@ -442,10 +488,12 @@ mod tests {
         );
         assert_eq!(out, Ok("Let's meet on Wednesday.".into()));
         let b = body(&seen);
-        // Remote requests never carry the sidecar-only kwargs.
+        // Remote requests never carry the sidecar-only kwargs; they send OpenAI-standard
+        // reasoning_effort instead.
         assert!(b.get("chat_template_kwargs").is_none());
+        assert_eq!(b["reasoning_effort"], "none");
         assert_eq!(b["temperature"], 0.2);
-        assert_eq!(b["max_tokens"], 64);
+        assert_eq!(b["max_tokens"], 512);
         assert_eq!(b["model"], "qwen3-1.7b");
         let msgs = b["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["role"], "system");
@@ -651,15 +699,57 @@ mod tests {
 
     #[test]
     fn structured_mode_raises_max_tokens() {
+        // Sidecar uses the tight local cap.
+        let s = Sidecar::new(crate::SidecarConfig::new(
+            "/nonexistent/llama-server".into(),
+            "/nonexistent/Qwen3-1.7B.gguf".into(),
+        ));
+        let sidecar_engine = RewriteEngine::sidecar(s, None);
+        let mid = "a".repeat(350);
+        assert_eq!(
+            sidecar_engine
+                .request(&mid, RewriteMode::Structured, Duration::from_secs(1))
+                .max_tokens,
+            Some(236)
+        );
+        // Remote uses the wider cap (2× local, min 512, max 4096).
         let (url, seen) = serve(|_| Reply::json(200, &reply("A list.", "stop")));
-        let text = "a".repeat(350);
+        let long = "a".repeat(909);
         let c = RewriteCtx {
             mode: RewriteMode::Structured,
             budget: Duration::from_secs(30),
             ..Default::default()
         };
-        let _ = remote(&url, None).rewrite(&text, &c);
-        assert_eq!(body(&seen)["max_tokens"], 236);
+        let _ = remote(&url, None).rewrite(&long, &c);
+        assert_eq!(body(&seen)["max_tokens"], 1096);
+    }
+
+    #[test]
+    fn remote_retries_without_reasoning_effort_when_rejected() {
+        let (url, seen) = serve(|req| {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            if v.get("reasoning_effort").is_some() {
+                Reply::json(400, r#"{"error":"unsupported parameter: reasoning_effort"}"#)
+            } else {
+                Reply::json(200, &reply("Hello there.", "stop"))
+            }
+        });
+        let e = remote(&url, Some("strict-model"));
+        assert_eq!(
+            e.rewrite("hello there", &ctx(RewriteMode::Clean)),
+            Ok("Hello there.".into())
+        );
+        // First request sent reasoning_effort, got 400, then retried without it.
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Subsequent requests remember and omit reasoning_effort on the first try.
+        assert_eq!(
+            e.rewrite("hello there", &ctx(RewriteMode::Clean)),
+            Ok("Hello there.".into())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        let last: serde_json::Value =
+            serde_json::from_slice(&seen.lock().unwrap().last().unwrap().body).unwrap();
+        assert!(last.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -682,6 +772,8 @@ mod tests {
         assert_eq!(e.name(), "Qwen3-1.7B");
         let req = e.request("hi", RewriteMode::Clean, Duration::from_secs(1));
         assert_eq!(req.extra["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(req.extra.get("reasoning_effort").is_none());
+        assert_eq!(req.max_tokens, Some(64));
         // A missing binary is a setup problem, not a timeout.
         let r = e.rewrite("hi there", &ctx(RewriteMode::Clean));
         assert!(matches!(r, Err(Fallback::Unavailable(_))), "{r:?}");
