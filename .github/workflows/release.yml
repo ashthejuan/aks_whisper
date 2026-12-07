@@ -1,0 +1,377 @@
+name: Release
+
+# Flow: a `vX.Y.Z` tag (made by scripts/release.sh) or a manual run for an existing tag.
+#   prepare  checks tag == [workspace.package] version, creates (or reuses) a DRAFT GitHub release
+#            with the CHANGELOG notes.
+#   macos    signs with the self-signed "aks_whisper Release" identity, builds .app/.dmg and the
+#            updater tarball (scripts/build-release.sh), uploads to the draft.
+#   windows  no-GPU Vulkan smoke test, then the NSIS installer + updater signature, uploads.
+#   publish  builds latest.json from the .sig assets, un-drafts the release, tells the Worker.
+# Nothing is public until every build succeeded. Rerunning is safe while the release is a draft.
+#
+# Required secrets: TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+#   MACOS_CERT_P12 (base64 .p12), MACOS_CERT_PASSWORD, RELEASE_API_TOKEN (Worker admin API).
+# Repository variable: SITE_URL (Worker base URL). Without SITE_URL or RELEASE_API_TOKEN the
+#   Worker is not notified and clients fall back to GitHub's latest.json.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release (for example v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare draft release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$tag' must look like v1.2.3"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+      - name: Check version and extract notes
+        id: meta
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          cargo_version="$(awk '
+            /^\[workspace\.package\]/ { on = 1; next }
+            /^\[/ { on = 0 }
+            on && /^version[[:space:]]*=/ { gsub(/.*=[[:space:]]*"/, ""); gsub(/".*/, ""); print; exit }
+          ' Cargo.toml)"
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::Tag $TAG does not match [workspace.package] version '$cargo_version' in Cargo.toml"
+            exit 1
+          fi
+          scripts/changelog-section.sh "$version" > notes.md
+          if [[ ! -s notes.md ]]; then
+            echo "::error::CHANGELOG.md has no notes for $version"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Look the release up through the API: it also lists drafts.
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | \"\(.id) \(.draft)\"")"
+          if [[ -z "$existing" ]]; then
+            gh release create "$TAG" --draft --verify-tag \
+              --title "aks_whisper $TAG" --notes-file notes.md
+          else
+            read -r id is_draft <<<"$existing"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release $TAG is already published; refusing to touch it"
+              exit 1
+            fi
+            echo "Reusing draft release $TAG (id $id)"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
+              -F "body=@notes.md" -f "name=aks_whisper ${TAG}" >/dev/null
+          fi
+
+  macos:
+    name: macOS (arm64)
+    needs: prepare
+    runs-on: macos-14
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - name: Install tauri-cli
+        run: cargo binstall tauri-cli@2.13.0 --no-confirm --locked || cargo install tauri-cli --version 2.13.0 --locked
+      - name: Import signing identity
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MACOS_CERT_P12" || -z "$MACOS_CERT_PASSWORD" ]]; then
+            echo "::error::Secrets MACOS_CERT_P12 and MACOS_CERT_PASSWORD must both be set"
+            exit 1
+          fi
+          KC="$RUNNER_TEMP/aks-release.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$KC_PASS"
+          echo "KC=$KC" >> "$GITHUB_ENV"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC" >/dev/null
+          # Keep the existing keychains in the search list and add ours.
+          existing="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KC" $existing
+          # Trust the self-signed cert for code signing. The system domain via sudo is the only
+          # non-interactive way; user-domain trust pops a GUI prompt and hangs CI.
+          security find-certificate -c "aks_whisper Release" -p "$KC" > "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign \
+            -k /Library/Keychains/System.keychain "$RUNNER_TEMP/cert.pem"
+          idents="$(security find-identity -p codesigning "$KC")"
+          echo "$idents"
+          grep -q '"aks_whisper Release"' <<<"$idents" || {
+            echo "::error::Identity 'aks_whisper Release' not found after import"
+            exit 1
+          }
+      - name: Build, sign and verify
+        env:
+          CI: 'true'
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: scripts/build-release.sh --identity "aks_whisper Release" --updater
+      - name: Collect and upload artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bundle="target/release/bundle"
+          shopt -s nullglob
+          dmgs=("$bundle"/dmg/*.dmg)
+          if ((${#dmgs[@]} != 1)); then
+            echo "::error::Expected exactly one .dmg in $bundle/dmg, found ${#dmgs[@]}"
+            exit 1
+          fi
+          for f in "$bundle/macos/aks_whisper.app.tar.gz" "$bundle/macos/aks_whisper.app.tar.gz.sig"; do
+            [[ -s "$f" ]] || { echo "::error::Missing or empty $f"; exit 1; }
+          done
+          out="$RUNNER_TEMP/assets"
+          mkdir -p "$out"
+          dmg_name="aks_whisper_${VERSION}_aarch64.dmg"
+          tar_name="aks_whisper_${VERSION}_aarch64.app.tar.gz"
+          cp "${dmgs[0]}" "$out/$dmg_name"
+          cp "$bundle/macos/aks_whisper.app.tar.gz" "$out/$tar_name"
+          cp "$bundle/macos/aks_whisper.app.tar.gz.sig" "$out/$tar_name.sig"
+          ls -l "$out"
+          gh release upload "$TAG" "$out/$dmg_name" "$out/$tar_name" "$out/$tar_name.sig" --clobber
+      - name: Delete temporary keychain
+        if: always()
+        run: |
+          if [[ -n "${KC:-}" && -e "$KC" ]]; then
+            security delete-keychain "$KC" || true
+          fi
+
+  windows:
+    name: Windows (x64, Vulkan)
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      # Keep the target dir short: whisper.cpp's nested CMake project exceeds the 260-char
+      # path limit otherwise (see ci.yml).
+      CARGO_TARGET_DIR: D:\t
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      - name: Check the updater signing key is set
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::secret TAURI_SIGNING_PRIVATE_KEY is not set"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - name: Install tauri-cli
+        shell: bash
+        run: cargo binstall tauri-cli@2.13.0 --no-confirm --locked || cargo install tauri-cli --version 2.13.0 --locked
+      - name: Fetch llama-server
+        shell: bash
+        run: bash scripts/fetch-llama-server.sh win-vulkan-x64
+      - name: Fetch the Vulkan loader
+        run: ./scripts/fetch-vulkan-loader.ps1
+      - name: Build cli (Vulkan)
+        run: cargo build -p cli --release --features vulkan
+      - name: Cache the tiny whisper model
+        uses: actions/cache@v4
+        with:
+          path: D:\models
+          key: ggml-tiny.en-921e4cf8686fdd99
+      - name: Smoke test (no GPU, CPU fallback)
+        shell: pwsh
+        env:
+          TINY_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin
+          TINY_SHA256: 921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exeDir = Join-Path $env:CARGO_TARGET_DIR "release"
+          # Ship the loader beside the exe, as the installer does for aks-app.exe.
+          Copy-Item crates/app/binaries/vulkan/vulkan-1.dll $exeDir
+
+          New-Item -ItemType Directory -Force D:\models | Out-Null
+          $model = "D:\models\ggml-tiny.en.bin"
+          if (-not (Test-Path $model)) {
+            Invoke-WebRequest -Uri $env:TINY_URL -OutFile $model -UseBasicParsing
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 $model).Hash.ToLowerInvariant()
+          if ($hash -ne $env:TINY_SHA256) { throw "tiny.en sha256 mismatch: $hash" }
+
+          # 2 s of a 440 Hz tone, 16 kHz mono 16-bit PCM. The text does not matter; the run must
+          # load the model, create the whisper context and decode without crashing.
+          $wav = Join-Path $env:RUNNER_TEMP "tone.wav"
+          $rate = 16000; $n = $rate * 2
+          $fs = [System.IO.File]::Create($wav)
+          $w = New-Object System.IO.BinaryWriter($fs)
+          $w.Write([System.Text.Encoding]::ASCII.GetBytes("RIFF")); $w.Write([int](36 + $n * 2))
+          $w.Write([System.Text.Encoding]::ASCII.GetBytes("WAVEfmt ")); $w.Write([int]16)
+          $w.Write([int16]1); $w.Write([int16]1); $w.Write([int]$rate); $w.Write([int]($rate * 2))
+          $w.Write([int16]2); $w.Write([int16]16)
+          $w.Write([System.Text.Encoding]::ASCII.GetBytes("data")); $w.Write([int]($n * 2))
+          for ($i = 0; $i -lt $n; $i++) {
+            $w.Write([int16](9000 * [Math]::Sin(2 * [Math]::PI * 440 * $i / $rate)))
+          }
+          $w.Close(); $fs.Close()
+
+          & (Join-Path $exeDir "cli.exe") transcribe --wav $wav --model $model
+          if ($LASTEXITCODE -ne 0) { throw "cli transcribe exited with $LASTEXITCODE" }
+      - name: Build the NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo tauri build --features vulkan `
+            --config crates/app/tauri.llama.conf.json `
+            --config crates/app/tauri.vulkan.conf.json `
+            --config crates/app/tauri.release.conf.json
+          if ($LASTEXITCODE -ne 0) { throw "cargo tauri build exited with $LASTEXITCODE" }
+      - name: Upload artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$(cygpath -u "$CARGO_TARGET_DIR")/release/bundle/nsis"
+          shopt -s nullglob
+          exes=("$dir"/*-setup.exe)
+          sigs=("$dir"/*-setup.exe.sig)
+          if ((${#exes[@]} != 1 || ${#sigs[@]} != 1)); then
+            echo "::error::Expected exactly one setup.exe and one .sig in $dir (found ${#exes[@]} / ${#sigs[@]})"
+            ls -l "$dir" || true
+            exit 1
+          fi
+          [[ "${sigs[0]}" == "${exes[0]}.sig" ]] || { echo "::error::sig does not match installer"; exit 1; }
+          ls -l "${exes[0]}" "${sigs[0]}"
+          gh release upload "$TAG" "${exes[0]}" "${sigs[0]}" --clobber
+
+  publish:
+    name: Publish release
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+      - name: Verify the release assets
+        run: |
+          set -euo pipefail
+          id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"${TAG}\" and .draft) | .id")"
+          [[ -n "$id" ]] || { echo "::error::No draft release for $TAG"; exit 1; }
+          assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${id}" --jq '.assets[].name')"
+          echo "$assets"
+          for want in \
+            "aks_whisper_${VERSION}_aarch64.dmg" \
+            "aks_whisper_${VERSION}_aarch64.app.tar.gz" \
+            "aks_whisper_${VERSION}_aarch64.app.tar.gz.sig" \
+            "aks_whisper_${VERSION}_x64-setup.exe" \
+            "aks_whisper_${VERSION}_x64-setup.exe.sig"; do
+            grep -Fxq "$want" <<<"$assets" || { echo "::error::Release is missing asset $want"; exit 1; }
+          done
+      - name: Build latest.json
+        run: |
+          set -euo pipefail
+          mkdir -p sigs out
+          gh release download "$TAG" -p '*.sig' -D sigs --clobber
+          scripts/changelog-section.sh "$VERSION" > notes.md
+          scripts/make-latest-json.sh "$VERSION" "$TAG" notes.md sigs out "aks_whisper_${VERSION}_aarch64.dmg"
+          jq . out/latest.json
+          gh release upload "$TAG" out/latest.json --clobber
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false --latest
+      - name: Notify the Worker
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          RELEASE_API_TOKEN: ${{ secrets.RELEASE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SITE_URL" || -z "$RELEASE_API_TOKEN" ]]; then
+            echo "::warning::SITE_URL or RELEASE_API_TOKEN is not set; the Worker was not notified (clients fall back to GitHub's latest.json)"
+            exit 0
+          fi
+          if ! curl --silent --show-error --fail-with-body \
+            --retry 5 --retry-all-errors --retry-delay 5 --max-time 30 \
+            -X POST "${SITE_URL%/}/api/admin/releases" \
+            -H "Authorization: Bearer ${RELEASE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data @out/release-payload.json; then
+            echo "::error::Failed to notify the Worker at ${SITE_URL%/}/api/admin/releases (the GitHub release is already published)"
+            exit 1
+          fi
+          echo
+          echo "Worker notified."
