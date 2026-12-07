@@ -1087,7 +1087,10 @@ mod tests {
         )
         .unwrap();
         let got = m.get(ModelRole::Llm, &id1).unwrap();
-        assert_eq!(got.remote_model.as_deref(), Some("anthropic/claude-haiku-4.5"));
+        assert_eq!(
+            got.remote_model.as_deref(),
+            Some("anthropic/claude-haiku-4.5")
+        );
         assert!(got.has_api_key);
 
         // Clearing key and setting LLM model to server default (blank) works.
@@ -1098,8 +1101,14 @@ mod tests {
 
         // Duplicate (same server + same model name) is rejected.
         assert!(
-            apply_remote_edit(&mut m, ModelRole::Llm, &id1, Some("openai/gpt-4o-mini"), None)
-                .is_err()
+            apply_remote_edit(
+                &mut m,
+                ModelRole::Llm,
+                &id1,
+                Some("openai/gpt-4o-mini"),
+                None
+            )
+            .is_err()
         );
 
         // Local models cannot be edited.
@@ -1112,8 +1121,14 @@ mod tests {
         s.remote_model = Some("whisper-1".into());
         let sid = register(&mut m, ModelRole::Stt, s, true);
         assert!(apply_remote_edit(&mut m, ModelRole::Stt, &sid, Some(""), None).is_err());
-        apply_remote_edit(&mut m, ModelRole::Stt, &sid, Some("gpt-4o-mini-transcribe"), Some(true))
-            .unwrap();
+        apply_remote_edit(
+            &mut m,
+            ModelRole::Stt,
+            &sid,
+            Some("gpt-4o-mini-transcribe"),
+            Some(true),
+        )
+        .unwrap();
         let got = m.get(ModelRole::Stt, &sid).unwrap();
         assert_eq!(got.remote_model.as_deref(), Some("gpt-4o-mini-transcribe"));
         assert!(got.has_api_key);

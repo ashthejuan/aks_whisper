@@ -83,9 +83,9 @@ const CORRECTION_PHRASES: [&[&str]; 5] = [
 
 /// Hedges and function words skipped when locating the old/new value around a correction cue.
 const CORRECTION_FILLERS: [&str; 31] = [
-    "think", "guess", "believe", "maybe", "probably", "pretty", "lets", "let", "make", "it",
-    "its", "that", "thats", "this", "to", "from", "is", "was", "were", "be", "been", "have",
-    "had", "did", "do", "in", "on", "at", "of", "for", "with",
+    "think", "guess", "believe", "maybe", "probably", "pretty", "lets", "let", "make", "it", "its",
+    "that", "thats", "this", "to", "from", "is", "was", "were", "be", "been", "have", "had", "did",
+    "do", "in", "on", "at", "of", "for", "with",
 ];
 
 /// Words before a correction cue to search for the superseded ("old") value.
