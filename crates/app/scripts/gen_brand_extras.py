@@ -161,7 +161,7 @@ def dmg_background(sc):
     apply_ink(img, halftone_mask((W, H), 12 * sc, edge_radius, ss=3, skip=in_text), 0.11)
 
     # halftone arrow: dotted arc plus a two-stroke dotted head
-    p0, p1, p2 = (262 * sc, 226 * sc), (336 * sc, 196 * sc), (398 * sc, 212 * sc)
+    p0, p1, p2 = (262 * sc, 236 * sc), (336 * sc, 206 * sc), (398 * sc, 222 * sc)
     arrow = Image.new("L", (W * 3, H * 3), 0)
     ad = ImageDraw.Draw(arrow)
 
