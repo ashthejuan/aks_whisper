@@ -105,8 +105,10 @@ jobs:
               exit 1
             fi
             echo "Reusing draft release $TAG (id $id)"
+            # tag_name must be restated: GitHub detaches a draft from its tag ("untagged-...")
+            # when a PATCH omits it, and the later uploads then fail with "release not found".
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
-              -F "body=@notes.md" -f "name=aks_whisper ${TAG}" >/dev/null
+              -f "tag_name=${TAG}" -F "body=@notes.md" -f "name=aks_whisper ${TAG}" >/dev/null
           fi
 
   macos:
