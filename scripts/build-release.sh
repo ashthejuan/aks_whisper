@@ -14,7 +14,7 @@
 # ---------------------------------------------------------------------------------------------
 # CI invocations (run from the repo root; the release workflow should mirror these)
 #
-# macOS (arm64, runner macos-latest). First import the self-signed identity from the secrets
+# macOS (arm64, runner macos-15). First import the self-signed identity from the secrets
 # MACOS_CERT_P12 / MACOS_CERT_PASSWORD (see `scripts/macos-dev-signing.sh create-release`) into a
 # temporary keychain, trusted for code signing. Then:
 #   export CI=true TAURI_BUNDLER_DMG_IGNORE_CI=true   # CI=true makes Tauri pass --skip-jenkins
@@ -30,7 +30,7 @@
 #     --config crates/app/tauri.llama.conf.json --config crates/app/tauri.release.conf.json
 # Artifacts: target/release/bundle/{macos/aks_whisper.app,dmg/*.dmg,macos/*.app.tar.gz{,.sig}}
 #
-# Windows (x64, runner windows-latest, PowerShell; Vulkan SDK installed first with
+# Windows (x64, runner windows-latest, GGML_NATIVE=OFF, PowerShell; Vulkan SDK installed first with
 # humbletim/install-vulkan-sdk, CARGO_TARGET_DIR=D:\t to keep CMake paths short):
 #   bash scripts/fetch-llama-server.sh win-vulkan-x64
 #   pwsh scripts/fetch-vulkan-loader.ps1
@@ -45,6 +45,9 @@
 # vulkan-1.dll sits beside the exe and llama\ beside it.
 # ---------------------------------------------------------------------------------------------
 set -euo pipefail
+
+# Never tune a release to the build machine's CPU (see .github/workflows/release.yml).
+export GGML_NATIVE=OFF
 
 IDENTITY="aks_whisper Release"
 UPDATER=0
