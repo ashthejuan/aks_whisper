@@ -33,6 +33,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Shipped binaries must not be tuned to the runner's CPU (whisper.cpp defaults to
+  # -mcpu=native / whatever SIMD the build machine has). OFF gives a fixed baseline:
+  # Apple M1 on macOS, AVX2 on x64. whisper-rs-sys forwards GGML_* to CMake.
+  GGML_NATIVE: "OFF"
 
 jobs:
   prepare:
@@ -124,6 +128,8 @@ jobs:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable-cpu
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-binstall
@@ -227,6 +233,8 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable-cpu
       - uses: humbletim/install-vulkan-sdk@v1.2
         with:
           version: 1.4.309.0
