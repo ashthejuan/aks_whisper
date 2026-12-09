@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- New app icon, Windows tray icon and installer art in the website's two-ink riso style.
+
+### Fixed
+
+- The macOS menu bar icon is now centred.
+
 ## [0.1.0] - 2026-12-07
 
 First release.

@@ -8,7 +8,7 @@ binaries and assets; each keeps its own license (copies ship in the bundle or th
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` and its ggml libraries, release `b12443`) | Local LLM sidecar, bundled as the `llama/` resource (license file: `llama/LICENSE`) | MIT |
 | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) via `whisper-rs` | Speech-to-text, statically linked into the app | MIT |
 | [Vulkan Loader](https://github.com/KhronosGroup/Vulkan-Loader) `vulkan-1.dll` (LunarG Vulkan Runtime 1.4.309.0), Windows only | Lets the Vulkan build start on PCs without a Vulkan runtime (CPU fallback); shipped next to the exe, license in `licenses/vulkan-loader-LICENSE.txt` | Apache-2.0 (with MIT components) |
-| [EB Garamond](https://github.com/octaviopardo/EBGaramond12) (`assets/brand/fonts`, license `OFL.txt` alongside) | Brand font used in the UI, installer art and website | SIL Open Font License 1.1 |
+| [Alegreya Sans](https://github.com/huertatipografica/Alegreya-Sans) (`assets/brand/fonts`, license `OFL-alegreyasans.txt` alongside) | Brand font used in the installer art and website | SIL Open Font License 1.1 |
 
 Rust crates (Tauri, tokio, and others) are linked statically; their licenses are listed in
 `Cargo.lock` and each crate's repository.

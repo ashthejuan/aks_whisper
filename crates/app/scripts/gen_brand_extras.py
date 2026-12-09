@@ -3,12 +3,11 @@
 
   * DMG background   -> crates/app/dmg/background{,@2x}.png + background.tiff (tiffutil, macOS)
   * NSIS installer   -> crates/app/icons/nsis-header.bmp (150x57), nsis-sidebar.bmp (164x314)
-  * Website assets   -> website/public/ (favicon.svg/.ico, apple-touch-icon, icon-192/512,
-                        site.webmanifest, og.jpg, img/bg-peacock-*.{webp,jpg,avif})
+  * Website icons    -> website/public/ (favicon.svg/.ico, apple-touch-icon, icon-192/512,
+                        site.webmanifest); the social card is website/scripts/gen_og.py
 
-Reads the committed fonts (assets/brand/fonts/) and the mark polygon from gen_icons.py; it
-never downloads anything. og.jpg and the img/ backgrounds also need the peacock original in
-backgrounds/ (gitignored, local only); without it they are skipped. website/ is gitignored.
+Reads the committed fonts (assets/brand/fonts/, Alegreya Sans) and the mark and palette from
+gen_icons.py; it never downloads anything. website/ is gitignored.
 
 Usage: python3 crates/app/scripts/gen_brand_extras.py
 """
@@ -20,7 +19,7 @@ import shutil
 import subprocess
 import sys
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, features
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 import gen_icons as gi
 
@@ -30,19 +29,16 @@ ICONS = os.path.join(ROOT, "crates", "app", "icons")
 DMG = os.path.join(ROOT, "crates", "app", "dmg")
 SITE = os.path.join(ROOT, "website", "public")
 FONTS = os.path.join(ROOT, "assets", "brand", "fonts")
-BG_SRC = os.path.join(ROOT, "backgrounds", "HYb3fiIaEAABDi-.jpeg")
 
-PAPER, INK = gi.PAPER, gi.INK
+PAPER, BLUE, PINK = gi.PAPER, gi.BLUE, gi.PINK
 SQ2 = math.sqrt(2.0)
 
 
 # --- helpers ---------------------------------------------------------------------------------
 
-def font(italic, size, weight=400):
-    name = "EBGaramond-Italic[wght].ttf" if italic else "EBGaramond[wght].ttf"
-    f = ImageFont.truetype(os.path.join(FONTS, name), size)
-    f.set_variation_by_axes([weight])
-    return f
+def font(weight, size):
+    """weight: 'Regular', 'Medium' or 'Black'."""
+    return ImageFont.truetype(os.path.join(FONTS, f"AlegreyaSans-{weight}.ttf"), size)
 
 
 def mix(a, b, t):
@@ -64,8 +60,22 @@ def mark_image(width, color, opacity=1.0, ss=4):
     return img
 
 
-def paste_centered(img, mark, cx, cy):
-    img.alpha_composite(mark, (round(cx - mark.width / 2), round(cy - mark.height / 2)))
+def paste_plates(img, width, cx, cy):
+    """The two-ink mark centred on (cx, cy): blue multiplied over an offset pink plate."""
+    off = max(1, round(width * 0.055))
+    blue, pink = mark_image(width, BLUE), mark_image(width, PINK)
+    x, y = round(cx - (blue.width + off) / 2), round(cy - (blue.height + off) / 2)
+    img.alpha_composite(pink, (x + off, y + off))
+    multiply_ink(img, blue.getchannel("A"), BLUE, (x, y))
+
+
+def multiply_ink(img, mask, color, at=(0, 0)):
+    """Overprint `color` through `mask` onto the opaque RGBA `img`."""
+    full = Image.new("L", img.size, 0)
+    full.paste(mask, at)
+    layer = Image.new("RGB", img.size, (255, 255, 255))
+    layer.paste(color, (0, 0), full)
+    img.paste(ImageChops.multiply(img.convert("RGB"), layer).convert("RGBA"))
 
 
 def halftone_mask(size, pitch, radius_fn, ss=3, skip=None):
@@ -89,7 +99,7 @@ def halftone_mask(size, pitch, radius_fn, ss=3, skip=None):
     return m.resize((w, h), Image.LANCZOS)
 
 
-def apply_ink(img, mask, opacity, color=INK):
+def apply_ink(img, mask, opacity, color=BLUE):
     mask = mask.point(lambda v: round(v * opacity))
     layer = Image.new("RGBA", img.size, color + (0,))
     layer.putalpha(mask)
@@ -135,30 +145,15 @@ def dmg_background(sc):
     base = ImageChops.add(base, Image.merge("RGB", (grain, grain, grain)), 1.0, -128)
     img = base.convert("RGBA")
 
-    # text first, to keep the dot screen away from it
-    title = font(False, 26 * sc, 500)
-    cap = font(True, 13 * sc, 400)
-    boxes = []
-    boxes.append(draw_text_centered(img, W / 2, 50 * sc, "Drag aks_whisper into Applications", title, INK))
-    boxes.append(
-        draw_text_centered(
-            img, W / 2, 366 * sc,
-            "First launch: System Settings → Privacy & Security → Open Anyway",
-            cap, mix(PAPER, INK, 0.7),
-        )
+    # title: blue over a misregistered pink plate, like the website headlines
+    title = font("Black", 28 * sc)
+    draw_text_centered(img, W / 2 + 2 * sc, 52 * sc, "Drag aks_whisper into Applications", title, PINK)
+    draw_text_centered(img, W / 2, 50 * sc, "Drag aks_whisper into Applications", title, BLUE)
+    draw_text_centered(
+        img, W / 2, 366 * sc,
+        "First launch: System Settings → Privacy & Security → Open Anyway",
+        font("Medium", 14 * sc), BLUE,
     )
-    pad = 14 * sc
-
-    def in_text(x, y):
-        return any(b[0] - pad < x < b[2] + pad and b[1] - pad < y < b[3] + pad for b in boxes)
-
-    def edge_radius(x, y):
-        tx = 1 - min(x, W - x) / (110.0 * sc)
-        ty = 1 - min(y, H - y) / (70.0 * sc)
-        t = max(tx, ty, 0.0)
-        return 3.0 * sc * smooth(t)
-
-    apply_ink(img, halftone_mask((W, H), 12 * sc, edge_radius, ss=3, skip=in_text), 0.11)
 
     # halftone arrow: dotted arc plus a two-stroke dotted head
     p0, p1, p2 = (262 * sc, 236 * sc), (336 * sc, 206 * sc), (398 * sc, 222 * sc)
@@ -192,7 +187,7 @@ def dmg_background(sc):
         a = ang + sign * math.radians(35)
         for m in range(1, 5):
             dot(tip[0] + math.cos(a) * m * 9.5 * sc, tip[1] + math.sin(a) * m * 9.5 * sc, r_head)
-    apply_ink(img, arrow.resize((W, H), Image.LANCZOS), 0.45)
+    apply_ink(img, arrow.resize((W, H), Image.LANCZOS), 1.0, PINK)
     return img.convert("RGB")
 
 
@@ -220,12 +215,7 @@ def make_nsis():
     # header 150x57
     w, h = 150, 57
     img = Image.new("RGBA", (w, h), PAPER + (255,))
-    apply_ink(
-        img,
-        halftone_mask((w, h), 6, lambda x, y: 2.1 * smooth(1 - x / (w * 0.62)), ss=4),
-        0.16,
-    )
-    paste_centered(img, mark_image(50, INK), w - 12 - 25, h / 2)
+    paste_plates(img, 56, w - 12 - 28, h / 2)
     save(img.convert("RGB"), os.path.join(ICONS, "nsis-header.bmp"))
 
     # sidebar 164x314
@@ -233,11 +223,14 @@ def make_nsis():
     img = Image.new("RGBA", (w, h), PAPER + (255,))
     apply_ink(
         img,
-        halftone_mask((w, h), 8, lambda x, y: 3.7 * smooth((y - 150) / (h - 150)), ss=4),
-        0.22,
+        halftone_mask((w, h), 8, lambda x, y: 3.4 * smooth((y - 170) / (h - 170)), ss=4),
+        0.7,
+        PINK,
     )
-    paste_centered(img, mark_image(104, INK), w / 2, 100)
-    draw_text_centered(img, w / 2, 152, "aks_whisper", font(False, 25, 500), INK)
+    paste_plates(img, 112, w / 2, 100)
+    name = font("Black", 28)
+    draw_text_centered(img, w / 2 + 2, 154, "aks_whisper", name, PINK)
+    draw_text_centered(img, w / 2, 152, "aks_whisper", name, BLUE)
     save(img.convert("RGB"), os.path.join(ICONS, "nsis-sidebar.bmp"))
 
 
@@ -245,16 +238,22 @@ def make_nsis():
 
 def favicon_svg():
     d = "M" + " L".join(f"{x} {y}" for x, y in gi.MARK_VERTS) + " Z"
-    width = 44.0
+    width, off = 52.0, 3.2
     k = width / gi.MARK_W
-    tx, ty = 32 - width / 2, 32 - gi.MARK_H * k / 2 - 0.6
+    tx, ty = 32 - (width + off) / 2, 32 - (gi.MARK_H * k + off * 0.8) / 2
+
+    def plate(cls, dx, dy):
+        return f'<path class="{cls}" transform="translate({tx + dx:.3f} {ty + dy:.3f}) scale({k:.6f})" d="{d}"/>\n'
+
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">\n'
-        "<style>.bg{fill:#efe3c6}.fg{fill:#16130f}"
-        "@media (prefers-color-scheme: dark){.bg{fill:#16130f}.fg{fill:#efe3c6}}</style>\n"
+        "<style>.bg{fill:#f7f6f2}.pink{fill:#ff48b0}.blue{fill:#3255a4;mix-blend-mode:multiply}"
+        "@media (prefers-color-scheme: dark){.bg{fill:#2b221d}.pink{fill:#ff5dbb}"
+        ".blue{fill:#7e9bff;mix-blend-mode:screen}}</style>\n"
         '<rect class="bg" width="64" height="64" rx="14"/>\n'
-        f'<path class="fg" transform="translate({tx:.3f} {ty:.3f}) scale({k:.6f})" d="{d}"/>\n'
-        "</svg>\n"
+        + plate("pink", off, off * 0.8)
+        + plate("blue", 0, 0)
+        + "</svg>\n"
     )
 
 
@@ -272,38 +271,6 @@ def write_bytes(path, data):
     print("wrote", os.path.relpath(path, ROOT), f"({os.path.getsize(path):,} B)")
 
 
-def make_og():
-    W, H = 1200, 630
-    src = Image.open(BG_SRC).convert("RGB")
-    k = max(W / src.width, H / src.height)
-    bg = src.resize((math.ceil(src.width * k), math.ceil(src.height * k)), Image.LANCZOS)
-    left, top = 0, (bg.height - H) // 2
-    bg = bg.crop((left, top, left + W, top + H)).convert("RGBA")
-
-    # paper wash over the left so text stays legible; the peacock stays untouched on the right
-    wash = Image.new("L", (W, H), 0)
-    px = wash.load()
-    for x in range(W):
-        a = 0.93 * (1 - smooth((x - 360) / 300.0)) if x > 360 else 0.93
-        v = round(255 * a)
-        for y in range(H):
-            px[x, y] = v
-    layer = Image.new("RGBA", (W, H), PAPER + (0,))
-    layer.putalpha(wash)
-    bg.alpha_composite(layer)
-
-    x0 = 72
-    mk = mark_image(170, INK)
-    bg.alpha_composite(mk, (x0, 150))
-    d = ImageDraw.Draw(bg)
-    d.text((x0 - 4, 372), "aks_whisper", font=font(False, 88, 500), fill=INK + (255,), anchor="ls")
-    tag = font(True, 36, 400)
-    ink2 = mix(PAPER, INK, 0.85) + (255,)
-    d.text((x0, 436), "Speak. It types.", font=tag, fill=ink2, anchor="lt")
-    d.text((x0, 480), "Nothing leaves your machine.", font=tag, fill=ink2, anchor="lt")
-    return bg.convert("RGB")
-
-
 def make_site():
     write_text(os.path.join(SITE, "favicon.svg"), favicon_svg())
     ico = [(s, gi.app_png(s, "bleed")) for s in (16, 32, 48)]
@@ -316,27 +283,12 @@ def make_site():
         '{\n  "name": "aks_whisper",\n  "short_name": "aks_whisper",\n'
         '  "description": "Speak. It types. Nothing leaves your machine.",\n'
         '  "start_url": "/",\n  "display": "standalone",\n'
-        '  "theme_color": "#efe3c6",\n  "background_color": "#efe3c6",\n'
+        '  "theme_color": "#F7F6F2",\n  "background_color": "#F7F6F2",\n'
         '  "icons": [\n'
         '    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},\n'
         '    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}\n'
         "  ]\n}\n",
     )
-    if not os.path.isfile(BG_SRC):
-        print(f"skipping og.jpg and img/: {BG_SRC} not found (backgrounds/ is local only)")
-        return
-    save(make_og(), os.path.join(SITE, "og.jpg"), quality=85, progressive=True, optimize=True)
-
-    src = Image.open(BG_SRC).convert("RGB")
-    avif = features.check("avif")
-    for w in (960, 1600):
-        h = round(src.height * w / src.width)
-        im = src.resize((w, h), Image.LANCZOS)
-        base = os.path.join(SITE, "img", f"bg-peacock-{w}")
-        save(im, base + ".webp", quality=78, method=6)
-        save(im, base + ".jpg", quality=80, progressive=True, optimize=True)
-        if avif:
-            save(im, base + ".avif", quality=55, speed=6)
 
 
 def main():
