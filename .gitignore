@@ -40,3 +40,6 @@ __pycache__/
 
 # Website style guide (local only)
 context/website-style-guide.md
+
+# Local demo recordings and HyperFrames video projects
+videos/
