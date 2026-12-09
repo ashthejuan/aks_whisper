@@ -9,11 +9,13 @@ written as PNG with zlib/struct. The .ico embeds PNG entries; the .icns is built
 Outputs (crates/app/icons/):
   * app icon: 32x32.png, 128x128.png, 128x128@2x.png, icon.png (512), icon-1024.png,
     icon.ico (16/24/32 full-bleed, 48/64/256 on the macOS grid), icon.icns. The icon is a
-    paper-coloured rounded square (macOS Big Sur grid: 824 px body in a 1024 canvas) with
-    the ink mark and a faint halftone dot screen (skipped below 160 px).
+    riso print: a paper rounded square (macOS Big Sur grid: 824 px body in a 1024 canvas),
+    the mark in blue ink over an offset pink plate (purple where they overprint) and grain
+    knocked out of the inks (skipped below 128 px).
   * macOS tray (tray-{idle,recording,busy,error}.png): black + alpha template images on a
-    constant 120x44 canvas (mark left, 28 px state-badge zone right) so the item never moves.
-  * Windows tray (tray-*-win.png): 32x32 colour, ink tile + paper mark + state accent dot.
+    constant 128x44 canvas. The mark is centred and the state badge sits in the right
+    margin, so the item never moves.
+  * Windows tray (tray-*-win.png): 32x32 colour, paper tile + two-ink mark + state dot.
 
 `gen_brand_extras.py` imports this module for the website icons. Usage:
     python3 crates/app/scripts/gen_icons.py
@@ -31,8 +33,11 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.normpath(os.path.join(HERE, "..", "icons"))
 
-PAPER = (0xEF, 0xE3, 0xC6)
-INK = (0x16, 0x13, 0x0F)
+# Riso palette, same hex values as the website (context/website-style-guide.md).
+PAPER = (0xF7, 0xF6, 0xF2)
+BLUE = (0x32, 0x55, 0xA4)
+PINK = (0xFF, 0x48, 0xB0)
+OVERPRINT = (0x32, 0x18, 0x71)  # BLUE x PINK, multiplied
 GOLD = (0xD6, 0xA0, 0x31)
 RED = (0xD6, 0x45, 0x3A)
 WHITE = (255, 255, 255)
@@ -117,6 +122,20 @@ def mark_layer(cx, cy, width, color, opacity=1.0):
     return (make_polygon_sdf(verts), color, opacity, (min(xs), min(ys), max(xs), max(ys)))
 
 
+def plate_layers(cx, cy, width, offset):
+    """The two-ink mark: a pink plate offset down-right under a blue plate, with the overlap
+    painted as the overprint colour. The pair is centred on (cx, cy)."""
+    dx, dy = offset, offset * 0.8
+    blue = mark_layer(cx - dx / 2, cy - dy / 2, width, BLUE)
+    pink = mark_layer(cx + dx / 2, cy + dy / 2, width, PINK)
+    b, p = blue[3], pink[3]
+    overlap = (
+        lambda x, y: max(blue[0](x, y), pink[0](x, y)),
+        OVERPRINT, 1.0, (p[0], p[1], b[2], b[3]),
+    )
+    return [pink, blue, overlap]
+
+
 # --- rasteriser -------------------------------------------------------------------------------
 
 def render(w, h, layers, scale=1.0):
@@ -187,11 +206,24 @@ BODY = (100.0, 100.0, 924.0, 924.0)  # macOS Big Sur grid
 BODY_RADIUS = 185.0
 BLEED = (0.0, 0.0, 1024.0, 1024.0)
 BLEED_RADIUS = 120.0
-HALFTONE_PITCH = 22.0
-HALFTONE_MAX_R = 5.5
-HALFTONE_START = 0.58  # fraction of body height where dots start (radius 0)
-HALFTONE_KNOCKOUT = 10.0
-HALFTONE_MIN_SIZE = 160
+GRAIN_CELL = 6.0  # design units
+GRAIN_DENSITY = 0.05
+GRAIN_MIN_SIZE = 128
+
+
+def grain_layer(plates):
+    """Small paper specks knocked out of the inks, from a fixed hash so output is stable."""
+    pink, blue = plates[0], plates[1]
+    bbox = (blue[3][0], blue[3][1], pink[3][2], pink[3][3])
+
+    def sdf(x, y):
+        i, j = int(x // GRAIN_CELL), int(y // GRAIN_CELL)
+        h = zlib.crc32(struct.pack("<ii", i, j)) / 0xFFFFFFFF
+        if h >= GRAIN_DENSITY or min(pink[0](x, y), blue[0](x, y)) > -1.0:
+            return 100.0
+        return -100.0
+
+    return (sdf, PAPER, 0.75, bbox)
 
 
 def smoothstep(t):
@@ -199,56 +231,26 @@ def smoothstep(t):
     return t * t * (3.0 - 2.0 * t)
 
 
-def halftone_layer(body, radius, mark_sdf, mark_bbox):
-    x0, y0, x1, y1 = body
-    height = y1 - y0
-    ystart = y0 + HALFTONE_START * height
-    p = HALFTONE_PITCH
-    inv_r2 = 1.0 / math.sqrt(2.0)
-    kx0, ky0, kx1, ky1 = mark_bbox
-    ko = HALFTONE_KNOCKOUT + HALFTONE_MAX_R + 2.0
-
-    def sdf(x, y):
-        u = (x + y) * inv_r2
-        v = (x - y) * inv_r2
-        cu = (math.floor(u / p + 0.5)) * p
-        cv = (math.floor(v / p + 0.5)) * p
-        cx = (cu + cv) * inv_r2
-        cy = (cu - cv) * inv_r2
-        t = smoothstep((cy - ystart) / (y1 - ystart))
-        r = HALFTONE_MAX_R * t
-        if r <= 0.05:
-            return 1.0
-        if kx0 - ko < cx < kx1 + ko and ky0 - ko < cy < ky1 + ko:
-            if mark_sdf(cx, cy) < HALFTONE_KNOCKOUT + r:
-                return 1.0
-        d = math.hypot(x - cx, y - cy) - r
-        # stay inside the body with a little inset (print-crop look at the corners)
-        return max(d, sd_round_rect(x, y, x0, y0, x1, y1, radius) + 6.0)
-
-    return (sdf, INK, 0.22, (x0, ystart - HALFTONE_MAX_R, x1, y1))
-
-
 def app_layers(size, kind="standard"):
     """kind: 'standard' (macOS grid, transparent margin), 'bleed' (fills the canvas, small
     corner radius), 'square' (fills the canvas, no rounding; iOS/maskable)."""
     if kind == "standard":
-        body, radius, mark_w = BODY, BODY_RADIUS, 600.0
+        body, radius, mark_w, offset = BODY, BODY_RADIUS, 600.0, 34.0
     elif kind == "bleed":
-        body, radius, mark_w = BLEED, BLEED_RADIUS, 700.0
+        body, radius, mark_w, offset = BLEED, BLEED_RADIUS, 800.0, 52.0
     else:
-        body, radius, mark_w = BLEED, 0.0, 700.0
+        body, radius, mark_w, offset = BLEED, 0.0, 700.0, 40.0
     x0, y0, x1, y1 = body
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2 - 0.01 * (y1 - y0)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     layers = [(lambda x, y: sd_round_rect(x, y, x0, y0, x1, y1, radius), PAPER, 1.0, body)]
     if kind == "standard" and size >= 64:
         layers.append(
-            (lambda x, y: abs(sd_round_rect(x, y, x0, y0, x1, y1, radius) + 6.0) - 1.5, INK, 0.08, body)
+            (lambda x, y: abs(sd_round_rect(x, y, x0, y0, x1, y1, radius) + 6.0) - 1.5, BLUE, 0.12, body)
         )
-    mark = mark_layer(cx, cy, mark_w, INK)
-    if size >= HALFTONE_MIN_SIZE:
-        layers.append(halftone_layer(body, radius, mark[0], mark[3]))
-    layers.append(mark)
+    plates = plate_layers(cx, cy, mark_w, offset)
+    layers += plates
+    if size >= GRAIN_MIN_SIZE:
+        layers.append(grain_layer(plates))
     return layers
 
 
@@ -256,11 +258,11 @@ def app_png(size, kind="standard"):
     return png_bytes(size, size, render(size, size, app_layers(size, kind), size / DESIGN))
 
 
-# --- macOS tray (template: black + alpha), constant 120x44 canvas --------------------------
+# --- macOS tray (template: black + alpha), constant 128x44 canvas --------------------------
 
-TRAY_W, TRAY_H = 120, 44
+TRAY_W, TRAY_H = 128, 44
 TRAY_MARK_BOX = (84.0, 36.0)
-BADGE_CX, BADGE_CY = 106.0, 22.0
+BADGE_CX, BADGE_CY = 115.0, 22.0
 
 
 def badge_recording(x, y):
@@ -293,7 +295,7 @@ BADGES = {"idle": None, "recording": badge_recording, "busy": badge_busy, "error
 def tray_template(state):
     bw, bh = TRAY_MARK_BOX
     width = min(bw, bh * MARK_W / MARK_H)
-    layers = [mark_layer(bw / 2, TRAY_H / 2, width, BLACK)]
+    layers = [mark_layer(TRAY_W / 2, TRAY_H / 2, width, BLACK)]
     badge = BADGES[state]
     if badge:
         layers.append((badge, BLACK, 1.0, (BADGE_CX - 12, BADGE_CY - 14, BADGE_CX + 12, BADGE_CY + 14)))
@@ -305,13 +307,13 @@ def tray_template(state):
 def tray_win(state):
     n = 32
     layers = [
-        (lambda x, y: sd_round_rect(x, y, 0, 0, n, n, 6.0), INK, 1.0, (0, 0, n, n)),
-        mark_layer(16.0, 13.0, 26.0, PAPER),
+        (lambda x, y: sd_round_rect(x, y, 0, 0, n, n, 6.0), PAPER, 1.0, (0, 0, n, n)),
+        *plate_layers(16.0, 13.0, 27.0, 2.0),
     ]
     color = {"recording": RED, "busy": GOLD, "error": RED}.get(state)
     if color:
         cx, cy = 25.5, 25.5
-        layers.append((lambda x, y: sd_circle(x, y, cx, cy, 6.0), INK, 1.0, (cx - 7, cy - 7, cx + 7, cy + 7)))
+        layers.append((lambda x, y: sd_circle(x, y, cx, cy, 6.0), PAPER, 1.0, (cx - 7, cy - 7, cx + 7, cy + 7)))
         layers.append((lambda x, y: sd_circle(x, y, cx, cy, 4.5), color, 1.0, (cx - 5, cy - 5, cx + 5, cy + 5)))
         if state == "error":
             layers.append(
